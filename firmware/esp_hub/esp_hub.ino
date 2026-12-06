@@ -40,7 +40,7 @@
 #ifndef UPDATE_BASE
 #define UPDATE_BASE ""
 #endif
-#define FW_VERSION "2.0.0"
+#define FW_VERSION "2.0.1"
 #define TZ_STR "EET-2EEST,M3.5.0/3,M10.5.0/4"
 
 // ---------- pins / addresses ----------
@@ -198,7 +198,7 @@ Screen *cacheOwner = nullptr;
 uint32_t wallGen = 1, cacheGen = 0;
 Msg msgs[10];
 int msgCount = 0;
-uint32_t frames = 0, fps = 0, flushUs = 0;
+uint32_t frames = 0, fps = 0, flushUs = 0, drawUs = 0;
 String updMsg = "ще не перевіряли";
 bool updNow = false, updForce = false, webOtaOk = false;
 
@@ -406,6 +406,7 @@ bool touchReadHW(int &x, int &y) {
 }
 bool touchSample(int &x, int &y) {
   if (sim.active) {
+    if (!sim.t0) sim.t0 = millis();
     uint32_t e = millis() - sim.t0;
     if (e <= sim.dur + sim.hold) {
       float k = sim.dur ? fminf(1.0f, e / (float)sim.dur) : 1.0f;
@@ -422,7 +423,7 @@ bool touchSample(int &x, int &y) {
 void simStart(int x0, int y0, int x1, int y1, uint32_t dur, uint32_t hold) {
   sim.x0 = x0; sim.y0 = y0; sim.x1 = x1; sim.y1 = y1;
   sim.dur = dur; sim.hold = hold;
-  sim.t0 = millis();
+  sim.t0 = 0;
   sim.active = true;
 }
 
@@ -1182,8 +1183,11 @@ void gestureFeed(bool p, int x, int y, uint32_t now) {
     gs.y0 = gs.y = gs.ly = y;
     gs.t0 = gs.lt = now;
     gs.vx = gs.vy = 0;
-    gs.ignore = !screenOn || tr.active;
-    if (!screenOn) { wakeScreen(); return; }
+    gs.ignore = (!screenOn && !sim.active) || tr.active;
+    if (!screenOn) {
+      wakeScreen();
+      if (gs.ignore) return;
+    }
     if (gs.ignore) return;
     gs.edge = depth > 1 && x < 40 && top()->backByEdge();
     if (!gs.edge) top()->onDown(x, y);
@@ -2731,6 +2735,8 @@ String statusJson() {
   d["on"] = screenOn;
   d["fps"] = fps;
   d["flush_ms"] = flushUs / 1000.0;
+  d["draw_ms"] = drawUs / 1000.0;
+  d["spi"] = prefs.getUChar("spi", 40);
   d["bright"] = cfg.bright;
   d["rssi"] = WiFi.RSSI();
   d["ip"] = WiFi.localIP().toString();
@@ -2866,6 +2872,7 @@ void webSetup() {
     if (web.hasArg("tswap")) cfg.tswap = web.arg("tswap").toInt();
     if (web.hasArg("tfx")) cfg.tfx = web.arg("tfx").toInt();
     if (web.hasArg("tfy")) cfg.tfy = web.arg("tfy").toInt();
+    if (web.hasArg("spi")) prefs.putUChar("spi", Px::imin(80, Px::imax(20, web.arg("spi").toInt())));
     saveCfg();
     dirty = true;
     web.send(200, "text/plain", "ok");
@@ -2996,7 +3003,11 @@ void setup() {
   Wire.begin(I2C_SDA, I2C_SCL, 400000);
   pinMode(BOOT_BTN, INPUT_PULLUP);
 
-  if (!gfx->begin()) {
+  Preferences sp;
+  sp.begin("esphub", true);
+  uint32_t spiHz = (uint32_t)sp.getUChar("spi", 40) * 1000000UL;
+  sp.end();
+  if (!gfx->begin(spiHz)) {
     Serial.println("Display init failed");
     while (true) delay(1000);
   }
@@ -3113,7 +3124,9 @@ void loop() {
   if (s->tick(now)) dirty = true;
   if (dirty) {
     dirty = false;
+    uint32_t t0 = micros();
     s->draw();
+    drawUs = micros() - t0;
     present();
   } else {
     delay(3);
