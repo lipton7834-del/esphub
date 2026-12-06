@@ -40,7 +40,7 @@
 #ifndef UPDATE_BASE
 #define UPDATE_BASE ""
 #endif
-#define FW_VERSION "2.0.1"
+#define FW_VERSION "2.0.2"
 #define TZ_STR "EET-2EEST,M3.5.0/3,M10.5.0/4"
 
 // ---------- pins / addresses ----------
@@ -145,6 +145,13 @@ struct Px {
   }
 };
 
+// canvas whose framebuffer can be swapped (double buffering)
+class FastCanvas : public Arduino_Canvas {
+ public:
+  FastCanvas(int16_t w, int16_t h, Arduino_G *o) : Arduino_Canvas(w, h, o) {}
+  void setFB(uint16_t *p) { _framebuffer = p; }
+};
+
 class Screen {
  public:
   virtual ~Screen() {}
@@ -170,7 +177,12 @@ class Screen {
 // ======================================================================
 Arduino_DataBus *bus = new Arduino_ESP32QSPI(LCD_CS, LCD_SCLK, LCD_D0, LCD_D1, LCD_D2, LCD_D3);
 Arduino_CO5300 *panel = new Arduino_CO5300(bus, LCD_RST, 0, W, H, 6, 0, 0, 0);
-Arduino_Canvas *gfx = new Arduino_Canvas(W, H, panel);
+FastCanvas *gfx = new FastCanvas(W, H, panel);
+uint16_t *bufA, *bufB, *shown;
+SemaphoreHandle_t panelMux;
+TaskHandle_t flushTaskH;
+volatile bool flushBusy = false;
+uint16_t *volatile flushSrc = nullptr;
 
 uint16_t *fb, *bg, *wall, *wallBlur, *dimBg, *snap, *nbuf, *cache, *iconSpr;
 uint8_t *iconA, *wallMask;
@@ -838,10 +850,54 @@ int wrapText(const String &text, String *lines, int maxLines, int maxChars) {
   return n;
 }
 
+void panelLock() { xSemaphoreTake(panelMux, portMAX_DELAY); }
+void panelUnlock() { xSemaphoreGive(panelMux); }
+void setBright(int b) {
+  panelLock();
+  panel->setBrightness(b);
+  panelUnlock();
+}
+void panelPower(bool on) {
+  panelLock();
+  if (on) panel->displayOn();
+  else panel->displayOff();
+  panelUnlock();
+}
+void panelBlit(int x, int y, uint16_t *p, int w, int h) {
+  panelLock();
+  panel->draw16bitRGBBitmap(x, y, p, w, h);
+  panelUnlock();
+}
+// second core sends finished frames to the display while the first one draws the next
+void flushTask(void *arg) {
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    uint32_t t = micros();
+    panelBlit(0, 0, flushSrc, W, H);
+    flushUs = micros() - t;
+    flushBusy = false;
+  }
+}
+void waitFlush() {
+  while (flushBusy) vTaskDelay(1);
+}
+// synchronous: show the current buffer now (keeps drawing into the same buffer)
 void present() {
   uint32_t t = micros();
-  gfx->flush();
+  panelBlit(0, 0, fb, W, H);
   flushUs = micros() - t;
+  shown = fb;
+  frames++;
+}
+// asynchronous: hand the buffer to the flush task and draw the next frame into the other one
+void presentAsync() {
+  waitFlush();
+  flushSrc = fb;
+  shown = fb;
+  flushBusy = true;
+  xTaskNotifyGive(flushTaskH);
+  fb = bg = (fb == bufA) ? bufB : bufA;
+  gfx->setFB(fb);
   frames++;
 }
 
@@ -965,13 +1021,13 @@ void sleepScreen() {
   if (cfg.aod) {
     aodDraw();
     curBright = 30;
-    panel->setBrightness(curBright);
+    setBright(curBright);
   } else {
     gfx->fillScreen(0);
     present();
     curBright = 0;
-    panel->setBrightness(0);
-    panel->displayOff();
+    setBright(0);
+    panelPower(false);
   }
   setCpuFrequencyMhz(80);
   applyWifi();
@@ -981,9 +1037,9 @@ void wakeScreen() {
   lastInput = millis();
   if (screenOn) return;
   setCpuFrequencyMhz(240);
-  if (!cfg.aod) panel->displayOn();
+  if (!cfg.aod) panelPower(true);
   curBright = 0;
-  panel->setBrightness(0);
+  setBright(0);
   screenOn = true;
   dirty = true;
   pmuRead();
@@ -1008,7 +1064,7 @@ void powerTick(uint32_t now) {
     lastRamp = now;
     int d = tgt - curBright, st = Px::imax(2, abs(d) / 5);
     curBright += d > 0 ? Px::imin(st, d) : Px::imax(-st, d);
-    panel->setBrightness(curBright);
+    setBright(curBright);
   }
 }
 
@@ -1039,7 +1095,7 @@ void startTrans(uint8_t type, int px, int py) {
 void navPush(Screen *s, uint8_t type, int px, int py) {
   if (depth >= 8) return;
   bool anim = cfg.anim && screenOn && type != TR_NONE && s->animated() && top()->animated();
-  if (anim) memcpy(snap, fb, NPIX * 2);
+  if (anim) memcpy(snap, shown, NPIX * 2);
   tr.active = false;
   stackS[depth] = s;
   stackT[depth] = type;
@@ -1056,7 +1112,7 @@ void navPop() {
   uint8_t type = inverseTrans(stackT[depth - 1]);
   int px = stackPX[depth - 1], py = stackPY[depth - 1];
   bool anim = cfg.anim && screenOn && type != TR_NONE && old->animated() && stackS[depth - 2]->animated();
-  if (anim) memcpy(snap, fb, NPIX * 2);
+  if (anim) memcpy(snap, shown, NPIX * 2);
   tr.active = false;
   old->leave();
   depth--;
@@ -1067,7 +1123,7 @@ void navPop() {
 void navHome() {
   if (depth <= 1) return;
   bool anim = cfg.anim && screenOn && top()->animated();
-  if (anim) memcpy(snap, fb, NPIX * 2);
+  if (anim) memcpy(snap, shown, NPIX * 2);
   tr.active = false;
   while (depth > 1) {
     top()->leave();
@@ -1079,7 +1135,7 @@ void navHome() {
 }
 void refreshFade() {
   if (!cfg.anim) { dirty = true; return; }
-  memcpy(snap, fb, NPIX * 2);
+  memcpy(snap, shown, NPIX * 2);
   startTrans(TR_FADE, CX, CY);
 }
 bool trySwipeBack(int dx, int dy) {
@@ -1151,7 +1207,7 @@ void transStep(uint32_t now) {
   float e = (now - tr.t0) / (float)tr.dur;
   if (e >= 1) e = 1;
   compose(Px::ease(e));
-  present();
+  presentAsync();
   if (e >= 1) {
     tr.active = false;
     dirty = true;
@@ -1402,7 +1458,7 @@ void drawBall() {
   y1 = Px::imin(H - 1, y1 | 1);
   int w = x1 - x0 + 1, h = y1 - y0 + 1;
   if (w > 80 || h > 80) {
-    panel->draw16bitRGBBitmap(0, 0, bg, W, H);
+    panelBlit(0, 0, bg, W, H);
     x0 = Px::imax(0, nx - BALL_R) & ~1;
     y0 = Px::imax(0, ny - BALL_R) & ~1;
     x1 = Px::imin(W - 1, (nx + BALL_R) | 1);
@@ -1418,7 +1474,7 @@ void drawBall() {
       int si = sy * BALL_D + sx;
       if (ballAlpha[si]) tmp[py * w + px] = ballSprite[si];
     }
-  panel->draw16bitRGBBitmap(x0, y0, tmp, w, h);
+  panelBlit(x0, y0, tmp, w, h);
   drawnX = nx;
   drawnY = ny;
 }
@@ -1543,7 +1599,7 @@ void mazeNewGame() {
   by = CY + sinf(a) * rr;
   vx = vy = 0;
   drawnX = drawnY = -1;
-  panel->draw16bitRGBBitmap(0, 0, bg, W, H);
+  panelBlit(0, 0, bg, W, H);
   drawBall();
   mazeStartMs = millis();
   mazeLastUs = micros();
@@ -2599,7 +2655,7 @@ bool checkAndUpdate(bool force) {
   if (!force && ver == badVersion()) { updMsg = ver + " не запустилась, чекаю нову"; return false; }
 
   bool wasOff = !screenOn;
-  if (wasOff) { setCpuFrequencyMhz(240); panel->displayOn(); panel->setBrightness(cfg.bright); }
+  if (wasOff) { setCpuFrequencyMhz(240); panelPower(true); setBright(cfg.bright); }
   showScreen("Оновлення", "версія " + ver, C_ACCENT);
   if (!http.begin(tls, base + "esp_hub.ino.bin")) { updMsg = "помилка адреси"; dirty = true; return false; }
   code = http.GET();
@@ -2794,7 +2850,7 @@ void sendFrame(bool bmp) {
   bool ball = (top() == appScr[1] && drawnX >= 0);
   for (int y0 = 0; y0 < H; y0 += 8) {
     int nr = Px::imin(8, H - y0);
-    memcpy(rows, &fb[y0 * W], nr * W * 2);
+    memcpy(rows, &shown[y0 * W], nr * W * 2);
     if (ball) {
       uint16_t *r16 = (uint16_t *)rows;
       for (int sy = 0; sy < BALL_D; sy++) {
@@ -2844,6 +2900,44 @@ void webSetup() {
     if (web.arg("b") == "pwr") onPwr();
     else onBack();
     web.send(200, "text/plain", "ok");
+  });
+  web.on("/bench", []() {
+    waitFlush();
+    JsonDocument d;
+    uint32_t t = micros();
+    memcpy(snap, wall, NPIX * 2);
+    d["memcpy"] = (micros() - t) / 1000.0;
+    t = micros();
+    for (int k = 0; k < 8; k++) blitIcon(k, 60 + k * 45, CY);
+    d["icons8"] = (micros() - t) / 1000.0;
+    t = micros();
+    drawIcon(0, CX, CY, 44);
+    d["bigicon"] = (micros() - t) / 1000.0;
+    t = micros();
+    glass(CX, CY, 116, 116, 116, 0, 0);
+    d["glass116"] = (micros() - t) / 1000.0;
+    t = micros();
+    ringAA(CX, CY, 221, 2, 0xFFFF, 5);
+    d["ring"] = (micros() - t) / 1000.0;
+    t = micros();
+    fillCircleAA(CX, CY, 58, 0xFFFF, 5);
+    d["circle58"] = (micros() - t) / 1000.0;
+    t = micros();
+    textC("Налаштування", CY, F_BODY, C_TEXT);
+    d["text"] = (micros() - t) / 1000.0;
+    t = micros();
+    textC("12:34", CY, F_TIME, C_TEXT);
+    d["bigtext"] = (micros() - t) / 1000.0;
+    t = micros();
+    for (int i = 0; i < NPIX; i++) fb[i] = Px::mix(snap[i], fb[i], 16);
+    d["fade"] = (micros() - t) / 1000.0;
+    t = micros();
+    present();
+    d["flush"] = (micros() - t) / 1000.0;
+    dirty = true;
+    String out;
+    serializeJson(d, out);
+    web.send(200, "application/json", out);
   });
   web.on("/wake", []() { wakeScreen(); web.send(200, "text/plain", "ok"); });
   web.on("/app", []() { openByKey(web.arg("name")); web.send(200, "text/plain", "ok"); });
@@ -3012,8 +3106,11 @@ void setup() {
     while (true) delay(1000);
   }
   gfx->setUTF8Print(true);
-  fb = bg = gfx->getFramebuffer();
-  panel->setBrightness(0);
+  fb = bg = shown = bufA = gfx->getFramebuffer();
+  bufB = (uint16_t *)ps_malloc(NPIX * 2);
+  panelMux = xSemaphoreCreateMutex();
+  xTaskCreatePinnedToCore(flushTask, "flush", 4096, nullptr, 2, &flushTaskH, 0);
+  setBright(0);
 
   wall = (uint16_t *)ps_malloc(NPIX * 2);
   wallBlur = (uint16_t *)ps_malloc(NPIX * 2);
@@ -3024,8 +3121,8 @@ void setup() {
   iconSpr = (uint16_t *)ps_malloc(NAPPS * ICON_D * ICON_D * 2);
   iconA = (uint8_t *)ps_malloc(ICON_D * ICON_D);
   wallMask = (uint8_t *)ps_malloc(NPIX);
-  if (!wall || !wallBlur || !dimBg || !snap || !nbuf || !cache || !iconSpr || !iconA || !wallMask) {
-    panel->setBrightness(150);
+  if (!bufB || !wall || !wallBlur || !dimBg || !snap || !nbuf || !cache || !iconSpr || !iconA || !wallMask) {
+    setBright(150);
     showScreen("Помилка", "немає PSRAM: перевір PSRAM OPI", C_WARN);
     while (true) delay(1000);
   }
@@ -3038,7 +3135,7 @@ void setup() {
   gfx->fillScreen(0);
   textC("EspHub", CY + 10, F_TITLE, C_TEXT);
   present();
-  for (int b = 0; b <= cfg.bright; b += 8) { panel->setBrightness(b); delay(4); }
+  for (int b = 0; b <= cfg.bright; b += 8) { setBright(b); delay(4); }
   curBright = cfg.bright;
 
   pmuInit();
@@ -3127,7 +3224,11 @@ void loop() {
     uint32_t t0 = micros();
     s->draw();
     drawUs = micros() - t0;
-    present();
+    if (s->animated()) presentAsync();
+    else {
+      waitFlush();
+      present();
+    }
   } else {
     delay(3);
   }
