@@ -40,7 +40,7 @@
 #ifndef UPDATE_BASE
 #define UPDATE_BASE ""
 #endif
-#define FW_VERSION "2.0.2"
+#define FW_VERSION "2.1.0"
 #define TZ_STR "EET-2EEST,M3.5.0/3,M10.5.0/4"
 
 // ---------- pins / addresses ----------
@@ -92,7 +92,9 @@
 #define F_NUM2 u8g2_font_logisoso28_tn
 
 #define NAPPS 8
-#define ICON_D 70
+#define ICON_D 84
+#define ICON_CX 42
+#define ICON_CY 40
 #define ICON_R 33
 
 // ======================================================================
@@ -184,7 +186,14 @@ TaskHandle_t flushTaskH;
 volatile bool flushBusy = false;
 uint16_t *volatile flushSrc = nullptr;
 
-uint16_t *fb, *bg, *wall, *wallBlur, *dimBg, *snap, *nbuf, *cache, *iconSpr;
+uint16_t *fb, *bg, *wall, *wallBlur, *dimBg, *snap, *nbuf, *iconSpr;
+#define NCACHE 8
+enum CacheId { CA_FACE, CA_HUB, CA_LIST, CA_PICKER, CA_SW, CA_TIMER, CA_LEVEL, CA_MSG };
+uint16_t *caches[NCACHE];
+uint32_t cacheKey[NCACHE];
+uint32_t bufTag[2] = {0, 0}, drawTag = 0;
+bool flushBE = false;
+uint16_t *beBuf = nullptr;
 uint8_t *iconA, *wallMask;
 
 Preferences prefs;
@@ -206,8 +215,7 @@ int depth = 0;
 Trans tr;
 Sim sim;
 Gest gs;
-Screen *cacheOwner = nullptr;
-uint32_t wallGen = 1, cacheGen = 0;
+uint32_t wallGen = 1;
 Msg msgs[10];
 int msgCount = 0;
 uint32_t frames = 0, fps = 0, flushUs = 0, drawUs = 0;
@@ -416,6 +424,40 @@ bool touchReadHW(int &x, int &y) {
   tpDown = true;
   return true;
 }
+struct TSample { bool p; int16_t x, y; uint32_t t; };
+TSample tq[64];
+volatile int tqHead = 0, tqTail = 0;
+portMUX_TYPE tqMux = portMUX_INITIALIZER_UNLOCKED;
+void touchTask(void *arg) {
+  bool lastP = false;
+  int lx = -1, ly = -1;
+  for (;;) {
+    int x = 0, y = 0;
+    bool p = tpOk ? touchReadHW(x, y) : false;
+    if (p != lastP || (p && (x != lx || y != ly))) {
+      portENTER_CRITICAL(&tqMux);
+      int n = (tqHead + 1) % 64;
+      if (n != tqTail) {
+        tq[tqHead].p = p; tq[tqHead].x = x; tq[tqHead].y = y; tq[tqHead].t = millis();
+        tqHead = n;
+      }
+      portEXIT_CRITICAL(&tqMux);
+      lastP = p; lx = x; ly = y;
+    }
+    vTaskDelay(pdMS_TO_TICKS(screenOn ? 10 : 60));
+  }
+}
+bool touchPop(TSample &o) {
+  bool ok = false;
+  portENTER_CRITICAL(&tqMux);
+  if (tqTail != tqHead) {
+    o = tq[tqTail];
+    tqTail = (tqTail + 1) % 64;
+    ok = true;
+  }
+  portEXIT_CRITICAL(&tqMux);
+  return ok;
+}
 bool touchSample(int &x, int &y) {
   if (sim.active) {
     if (!sim.t0) sim.t0 = millis();
@@ -429,8 +471,7 @@ bool touchSample(int &x, int &y) {
     sim.active = false;
     return false;
   }
-  if (!tpOk) return false;
-  return touchReadHW(x, y);
+  return false;
 }
 void simStart(int x0, int y0, int x1, int y1, uint32_t dur, uint32_t hold) {
   sim.x0 = x0; sim.y0 = y0; sim.x1 = x1; sim.y1 = y1;
@@ -680,15 +721,45 @@ void makeWallpaper(int id) {
 
 void paintWall() { memcpy(fb, wall, NPIX * 2); }
 void paintDim() { memcpy(fb, dimBg, NPIX * 2); }
-bool useCache(Screen *s) {
-  if (cacheOwner != s || cacheGen != wallGen) return false;
-  memcpy(fb, cache, NPIX * 2);
+uint32_t keyMix(uint32_t key) { return (key * 2654435761UL) ^ (wallGen * 40503UL) ^ 0x9E3779B9UL; }
+uint32_t strHash(const char *s) {
+  uint32_t h = 2166136261UL;
+  while (*s) h = (h ^ (uint8_t)*s++) * 16777619UL;
+  return h;
+}
+bool useCache(int id, uint32_t key) {
+  if (!caches[id] || cacheKey[id] != keyMix(key)) return false;
+  memcpy(fb, caches[id], NPIX * 2);
   return true;
 }
-void storeCache(Screen *s) {
-  memcpy(cache, fb, NPIX * 2);
-  cacheOwner = s;
-  cacheGen = wallGen;
+void storeCache(int id, uint32_t key) {
+  if (!caches[id]) caches[id] = (uint16_t *)ps_malloc(NPIX * 2);
+  if (!caches[id]) return;
+  memcpy(caches[id], fb, NPIX * 2);
+  cacheKey[id] = keyMix(key);
+}
+bool cacheValid(int id, uint32_t key) { return caches[id] && cacheKey[id] == keyMix(key); }
+int bufIdx(uint16_t *b) { return b == bufA ? 0 : 1; }
+// copy back only a ring (annulus) of a cached background
+void restoreAnnulus(const uint16_t *src, float r0, float r1) {
+  float r02 = r0 * r0, r12 = r1 * r1;
+  int y0 = Px::imax(0, (int)(CY - r1 - 1)), y1 = Px::imin(H - 1, (int)(CY + r1 + 1));
+  for (int y = y0; y <= y1; y++) {
+    float dy = y + 0.5f - CY, dy2 = dy * dy;
+    if (dy2 >= r12) continue;
+    int xo = (int)sqrtf(r12 - dy2) + 2;
+    int a = Px::imax(0, CX - xo), b = Px::imin(W, CX + xo);
+    uint16_t *d = fb + y * W;
+    const uint16_t *sr = src + y * W;
+    if (dy2 < r02) {
+      int xi = (int)sqrtf(r02 - dy2) - 1;
+      int ia = CX - xi, ib = CX + xi;
+      if (ia > a) memcpy(d + a, sr + a, (ia - a) * 2);
+      if (b > ib) memcpy(d + ib, sr + ib, (b - ib) * 2);
+    } else {
+      memcpy(d + a, sr + a, (b - a) * 2);
+    }
+  }
 }
 
 void iconDisc(float cx, float cy, float r, uint16_t c1, uint16_t c2) {
@@ -777,23 +848,29 @@ void drawIcon(int id, float cx, float cy, float r) {
 }
 
 void buildIcons() {
-  float c = ICON_D / 2.0f;
+  // icon disc + soft drop shadow baked into one sprite: out = mix(sprite, background, alpha)
+  static float ai[ICON_D * ICON_D];
   for (int y = 0; y < ICON_D; y++)
     for (int x = 0; x < ICON_D; x++) {
-      float d = hypotf(x + 0.5f - c, y + 0.5f - c);
-      iconA[y * ICON_D + x] = (uint8_t)(Px::clampf(ICON_R + 0.5f - d, 0, 1) * 32);
+      float a = Px::clampf(ICON_R + 0.5f - hypotf(x + 0.5f - ICON_CX, y + 0.5f - ICON_CY), 0, 1);
+      float sd = Px::clampf((ICON_R + 4 - hypotf(x + 0.5f - ICON_CX, y + 0.5f - (ICON_CY + 4))) / 7.0f, 0, 1);
+      float as = sd * sd * 0.32f;
+      float A = a + as * (1 - a);
+      ai[y * ICON_D + x] = A > 0 ? a / A : 0;
+      iconA[y * ICON_D + x] = (uint8_t)(A * 32 + 0.5f);
     }
   for (int id = 0; id < NAPPS; id++) {
     for (int y = 0; y < ICON_D; y++) memset(fb + y * W, 0, ICON_D * 2);
-    iconDisc(c, c, ICON_R + 1, APPS[id].c1, APPS[id].c2);
-    drawGlyph(id, c, c, ICON_R / 34.0f, 0xFFFF);
-    for (int y = 0; y < ICON_D; y++) memcpy(iconSpr + (id * ICON_D + y) * ICON_D, fb + y * W, ICON_D * 2);
+    iconDisc(ICON_CX, ICON_CY, ICON_R + 1, APPS[id].c1, APPS[id].c2);
+    drawGlyph(id, ICON_CX, ICON_CY, ICON_R / 34.0f, 0xFFFF);
+    for (int y = 0; y < ICON_D; y++)
+      for (int x = 0; x < ICON_D; x++)
+        iconSpr[(id * ICON_D + y) * ICON_D + x] = Px::mix(fb[y * W + x], 0, (int)(ai[y * ICON_D + x] * 32 + 0.5f));
   }
 }
 
 void blitIcon(int id, int cx, int cy) {
-  fillCircleAA(cx, cy + 4, ICON_R + 2, 0, 10);
-  int x0 = cx - ICON_D / 2, y0 = cy - ICON_D / 2;
+  int x0 = cx - ICON_CX, y0 = cy - ICON_CY;
   const uint16_t *sp = iconSpr + id * ICON_D * ICON_D;
   for (int sy = 0; sy < ICON_D; sy++) {
     int y = y0 + sy;
@@ -803,7 +880,8 @@ void blitIcon(int id, int cx, int cy) {
       int x = x0 + sx;
       if (x < 0 || x >= W) continue;
       int a = iconA[sy * ICON_D + sx];
-      if (a) row[x] = Px::mix(sp[sy * ICON_D + sx], row[x], a);
+      if (a >= 32) row[x] = sp[sy * ICON_D + sx];
+      else if (a) row[x] = Px::mix(sp[sy * ICON_D + sx], row[x], a);
     }
   }
 }
@@ -873,7 +951,7 @@ void flushTask(void *arg) {
   for (;;) {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     uint32_t t = micros();
-    panelBlit(0, 0, flushSrc, W, H);
+    blitFrame(flushSrc);
     flushUs = micros() - t;
     flushBusy = false;
   }
@@ -882,15 +960,37 @@ void waitFlush() {
   while (flushBusy) vTaskDelay(1);
 }
 // synchronous: show the current buffer now (keeps drawing into the same buffer)
+void blitFrame(uint16_t *src) {
+  if (flushBE && beBuf) {
+    for (int y = 0; y < H; y += 16) {
+      int n = Px::imin(16, H - y);
+      const uint32_t *s32 = (const uint32_t *)(src + y * W);
+      uint32_t *d32 = (uint32_t *)beBuf;
+      for (int i = 0; i < n * W / 2; i++) {
+        uint32_t v = s32[i];
+        d32[i] = ((v & 0x00FF00FFUL) << 8) | ((v >> 8) & 0x00FF00FFUL);
+      }
+      panelLock();
+      panel->draw16bitBeRGBBitmap(0, y, beBuf, W, n);
+      panelUnlock();
+    }
+  } else {
+    panelBlit(0, 0, src, W, H);
+  }
+}
 void present() {
+  bufTag[bufIdx(fb)] = drawTag;
+  drawTag = 0;
   uint32_t t = micros();
-  panelBlit(0, 0, fb, W, H);
+  blitFrame(fb);
   flushUs = micros() - t;
   shown = fb;
   frames++;
 }
 // asynchronous: hand the buffer to the flush task and draw the next frame into the other one
 void presentAsync() {
+  bufTag[bufIdx(fb)] = drawTag;
+  drawTag = 0;
   waitFlush();
   flushSrc = fb;
   shown = fb;
@@ -1084,6 +1184,7 @@ uint8_t inverseTrans(uint8_t t) {
 }
 void startTrans(uint8_t type, int px, int py) {
   top()->draw();
+  drawTag = 0;
   memcpy(nbuf, fb, NPIX * 2);
   tr.type = type;
   tr.px = px;
@@ -1251,7 +1352,7 @@ void gestureFeed(bool p, int x, int y, uint32_t now) {
   }
   if (p && gs.down) {
     if (gs.ignore) return;
-    float dt = (now - gs.lt) / 1000.0f;
+    float dt = (int32_t)(now - gs.lt) / 1000.0f;
     if (dt > 0.001f) {
       gs.vx = gs.vx * 0.5f + (x - gs.lx) / dt * 0.5f;
       gs.vy = gs.vy * 0.5f + (y - gs.ly) / dt * 0.5f;
@@ -1271,7 +1372,7 @@ void gestureFeed(bool p, int x, int y, uint32_t now) {
     gs.down = false;
     if (gs.ignore) return;
     int dx = gs.x - gs.x0, dy = gs.y - gs.y0;
-    if (now - gs.lt > 90) gs.vx = gs.vy = 0;
+    if ((int32_t)(now - gs.lt) > 90) gs.vx = gs.vy = 0;
     bool tap = !gs.moved && !gs.longDone;
     if (gs.edge) {
       if (dx > 60 && abs(dx) > abs(dy)) navPop();
@@ -1288,11 +1389,24 @@ void gestureFeed(bool p, int x, int y, uint32_t now) {
 void inputTick(uint32_t now) {
   static uint32_t lastPoll = 0, lastBtn = 0;
   static bool pwrWas = false, bootWas = false;
-  if (now - lastPoll >= (uint32_t)(screenOn ? 8 : 70)) {
-    lastPoll = now;
-    int x = 0, y = 0;
-    bool p = touchSample(x, y);
-    gestureFeed(p, x, y, now);
+  if (sim.active) {
+    if (now - lastPoll >= 8) {
+      lastPoll = now;
+      int x = 0, y = 0;
+      bool p = touchSample(x, y);
+      gestureFeed(p, x, y, now);
+    }
+  } else {
+    TSample ts;
+    bool any = false;
+    while (touchPop(ts)) {
+      any = true;
+      gestureFeed(ts.p, ts.x, ts.y, ts.t);
+    }
+    if (!any && gs.down && !gs.ignore && !gs.moved && !gs.longDone && now - gs.t0 > 600) {
+      gs.longDone = true;  // finger resting: long press
+      if (!gs.edge) top()->onLong(gs.x, gs.y);
+    }
   }
   if (now - lastBtn >= 40) {
     lastBtn = now;
@@ -1672,31 +1786,34 @@ void mazeLoop() {
 // Screens
 // ======================================================================
 void faceDigital() {
-  paintWall();
   struct tm t;
   bool ok = getNow(t);
-  char buf[40];
-  ringAA(CX, CY, 221, 2, 0xFFFF, 5);
-  if (ok) arcAA(CX, CY, 221, 5, 0, (t.tm_sec + 1) * 6.0f, C_ACCENT, 32);
+  char buf[40], pb[12];
   if (ok) snprintf(buf, sizeof(buf), "%s, %d %s", DAYS[t.tm_wday], t.tm_mday, MONTHS[t.tm_mon]);
   else strcpy(buf, "час не задано");
-  int tw = textW(buf, F_BODY);
-  glass(CX, CY - 112, tw / 2 + 24, 23, 23, 0, 0);
-  textC(buf, CY - 105, F_BODY, C_TEXT);
+  if (bat.pct >= 0) snprintf(pb, sizeof(pb), "%d%%", bat.pct);
+  else strcpy(pb, "USB");
+  bool wf = WiFi.status() == WL_CONNECTED;
+  uint32_t key = strHash(buf) ^ (strHash(pb) * 31) ^ (wf ? 0x55 : 0) ^ (bat.charging ? 0xAA00 : 0) ^ 0xD1;
+  if (!useCache(CA_FACE, key)) {
+    paintWall();
+    ringAA(CX, CY, 221, 2, 0xFFFF, 5);
+    int tw = textW(buf, F_BODY);
+    glass(CX, CY - 112, tw / 2 + 24, 23, 23, 0, 0);
+    textC(buf, CY - 105, F_BODY, C_TEXT);
+    int pw = textW(pb, F_BODY);
+    int total = 32 + 6 + pw + (wf ? 34 : 0);
+    glass(CX, CY + 112, total / 2 + 22, 23, 23, 0, 0);
+    int x = CX - total / 2;
+    drawBattery(x, CY + 112);
+    textAt(pb, x + 38, CY + 119, F_BODY, C_TEXT, 0);
+    if (wf) drawWifiIcon(x + total - 12, CY + 120, C_TEXT);
+    storeCache(CA_FACE, key);
+  }
+  if (ok) arcAA(CX, CY, 221, 5, 0, (t.tm_sec + 1) * 6.0f, C_ACCENT, 32);
   if (ok) strftime(buf, sizeof(buf), "%H:%M", &t);
   else strcpy(buf, "--:--");
   textC(buf, CY + 46, F_TIME, ok ? C_TEXT : C_DIM);
-  char pb[12];
-  if (bat.pct >= 0) snprintf(pb, sizeof(pb), "%d%%", bat.pct);
-  else strcpy(pb, "USB");
-  int pw = textW(pb, F_BODY);
-  bool wf = WiFi.status() == WL_CONNECTED;
-  int total = 32 + 6 + pw + (wf ? 34 : 0);
-  glass(CX, CY + 112, total / 2 + 22, 23, 23, 0, 0);
-  int x = CX - total / 2;
-  drawBattery(x, CY + 112);
-  textAt(pb, x + 38, CY + 119, F_BODY, C_TEXT, 0);
-  if (wf) drawWifiIcon(x + total - 12, CY + 120, C_TEXT);
 }
 
 void hand(float deg, float len, float tail, float w, uint16_t col) {
@@ -1705,10 +1822,12 @@ void hand(float deg, float len, float tail, float w, uint16_t col) {
   lineAA(CX - sa * tail, CY + ca * tail, CX + sa * len, CY - ca * len, w, col, 32);
 }
 void faceAnalog() {
-  paintWall();
   struct tm t;
   bool ok = getNow(t);
   char buf[16];
+  uint32_t key = 0xA7A0 ^ (ok ? t.tm_mday * 977 + t.tm_wday * 13 : 1) ^ ((bat.pct + 2) << 20) ^ (bat.charging ? 0x5A5A : 0);
+  if (!useCache(CA_FACE, key)) {
+  paintWall();
   for (int i = 0; i < 60; i++) {
     float a = i * 6 * DEG_TO_RAD, sa = sinf(a), ca = cosf(a);
     if (i % 5 == 0) lineAA(CX + sa * 198, CY - ca * 198, CX + sa * 216, CY - ca * 216, 5, C_TEXT, 32);
@@ -1729,6 +1848,10 @@ void faceAnalog() {
     textC(DAYS[t.tm_wday], CY + 76, F_SMALL, C_ACCENT);
     snprintf(buf, sizeof(buf), "%d", t.tm_mday);
     textC(buf, CY + 112, F_NUM2, C_TEXT);
+  }
+  storeCache(CA_FACE, key);
+  }
+  if (ok) {
     float hA = ((t.tm_hour % 12) + t.tm_min / 60.0f) * 30, mA = (t.tm_min + t.tm_sec / 60.0f) * 6;
     hand(hA, 118, 18, 11, C_TEXT);
     hand(mA, 182, 18, 7, C_TEXT);
@@ -1795,21 +1918,27 @@ class HubScreen : public Screen {
     y = CY - (int)(cosf(a) * 178);
   }
   void draw() {
-    if (!useCache(this)) {
-      paintWall();
-      glass(CX, CY, 116, 116, 116, 0, 0);
-      storeCache(this);
-    }
     int f = focused();
+    uint32_t tag = 0x48550000UL ^ (f + 1) ^ (wallGen << 8);
+    if (bufTag[bufIdx(fb)] == tag && cacheValid(CA_HUB, 1)) {
+      restoreAnnulus(caches[CA_HUB], 128, 228);  // only the icon ring moved
+    } else {
+      if (!useCache(CA_HUB, 1)) {
+        paintWall();
+        glass(CX, CY, 116, 116, 116, 0, 0);
+        storeCache(CA_HUB, 1);
+      }
+      fillCircleAA(CX, CY - 26, 58, APPS[f].c1, 5);
+      drawIcon(f, CX, CY - 26, 44);
+      textC(APPS[f].name, CY + 58, F_BODY, C_TEXT);
+    }
     for (int k = 0; k < NAPPS; k++) {
       int x, y;
       iconPos(k, x, y);
       if (k == f) ringAA(x, y, ICON_R + 7, 2.5f, 0xFFFF, 22);
       blitIcon(k, x, y);
     }
-    fillCircleAA(CX, CY - 26, 58, APPS[f].c1, 5);
-    drawIcon(f, CX, CY - 26, 44);
-    textC(APPS[f].name, CY + 58, F_BODY, C_TEXT);
+    drawTag = tag;
   }
   void onDown(int x, int y) {
     dragging = true;
@@ -1916,10 +2045,7 @@ class QuickScreen : public Screen {
     }
   }
   void draw() {
-    if (!useCache(this)) {
-      paintDim();
-      storeCache(this);
-    }
+    paintDim();
     struct tm t;
     char buf[40];
     if (getNow(t)) strftime(buf, sizeof(buf), "%H:%M", &t);
@@ -2002,10 +2128,10 @@ class ListScreen : public Screen {
   }
   float maxScroll() { return (float)Px::imax(0, (count() - 1) * SPACING); }
   void draw() {
-    if (!useCache(this)) {
+    if (!useCache(CA_LIST, 1)) {
       paintDim();
       glass(CX, CY, 168, 33, 33, 0, 0);
-      storeCache(this);
+      storeCache(CA_LIST, 1);
     }
     int n = count();
     for (int i = 0; i < n; i++) {
@@ -2094,11 +2220,11 @@ class PickerScreen : public Screen {
   }
   float frac() { return (val - vmin) / (float)(vmax - vmin); }
   void draw() {
-    if (!useCache(this)) {
+    if (!useCache(CA_PICKER, 1)) {
       paintDim();
       arcAA(CX, CY, 196, 26, 210, 510, 0xFFFF, 4);
       glass(CX, CY + 105, 62, 23, 23, 0, 0);
-      storeCache(this);
+      storeCache(CA_PICKER, 1);
     }
     float a1 = 210 + frac() * 300;
     arcAA(CX, CY, 196, 26, 210, a1 + 0.01f, C_ACCENT, 32);
@@ -2300,10 +2426,10 @@ class MsgViewScreen : public Screen {
   int idx = 0;
   const char *name() { return "message"; }
   void draw() {
-    if (!useCache(this)) {
+    if (!useCache(CA_MSG, 1)) {
       paintWall();
       glass(CX, CY, 196, 196, 196, 0, 0);
-      storeCache(this);
+      storeCache(CA_MSG, 1);
     }
     if (idx >= msgCount) {
       textC("Немає повідомлень", CY, F_BODY, C_DIM);
@@ -2348,7 +2474,7 @@ class StopwatchScreen : public Screen {
   uint32_t elapsed() { return acc + (running ? millis() - t0 : 0); }
   bool keepAwake() { return running; }
   void draw() {
-    if (!useCache(this)) {
+    if (!useCache(CA_SW, 1)) {
       paintDim();
       for (int i = 0; i < 60; i++) {
         float a = i * 6 * DEG_TO_RAD;
@@ -2356,7 +2482,7 @@ class StopwatchScreen : public Screen {
       }
       glass(CX - 64, CY + 128, 34, 34, 34, 0, 0);
       glass(CX + 64, CY + 128, 34, 34, 34, C_ACCENT, 10);
-      storeCache(this);
+      storeCache(CA_SW, 1);
     }
     uint32_t e = elapsed();
     if (e) arcAA(CX, CY, 206, 6, 0, fmaxf((e % 60000) * 0.006f, 0.5f), C_ACCENT, 32);
@@ -2413,11 +2539,11 @@ class TimerScreen : public Screen {
       textC("торкнись, щоб зупинити", CY + 52, F_SMALL, ph ? 0 : C_DIM);
       return;
     }
-    if (!useCache(this)) {
+    if (!useCache(CA_TIMER, 1)) {
       paintDim();
       ringAA(CX, CY, 200, 18, 0xFFFF, 4);
       glass(CX, CY + 122, 32, 32, 32, C_ACCENT, 10);
-      storeCache(this);
+      storeCache(CA_TIMER, 1);
     }
     char b[16];
     uint32_t rem = remaining();
@@ -2507,14 +2633,14 @@ class LevelScreen : public Screen {
     return true;
   }
   void draw() {
-    if (!useCache(this)) {
+    if (!useCache(CA_LEVEL, 1)) {
       gfx->fillScreen(0);
       ringAA(CX, CY, 70, 2, C_FAINT, 32);
       ringAA(CX, CY, 140, 2, C_FAINT, 32);
       ringAA(CX, CY, 205, 2, C_FAINT, 32);
       lineAA(CX - 205, CY, CX + 205, CY, 1.5f, C_FAINT, 32);
       lineAA(CX, CY - 205, CX, CY + 205, 1.5f, C_FAINT, 32);
-      storeCache(this);
+      storeCache(CA_LEVEL, 1);
     }
     float px = -fx * 260, py = -fy * 260, m = hypotf(px, py);
     if (m > 175) { px *= 175 / m; py *= 175 / m; }
@@ -2931,9 +3057,19 @@ void webSetup() {
     t = micros();
     for (int i = 0; i < NPIX; i++) fb[i] = Px::mix(snap[i], fb[i], 16);
     d["fade"] = (micros() - t) / 1000.0;
+    bool keep = flushBE;
+    flushBE = false;
     t = micros();
     present();
     d["flush"] = (micros() - t) / 1000.0;
+    flushBE = true;
+    t = micros();
+    present();
+    d["flush_be"] = (micros() - t) / 1000.0;
+    flushBE = keep;
+    t = micros();
+    restoreAnnulus(wall, 128, 228);
+    d["annulus"] = (micros() - t) / 1000.0;
     dirty = true;
     String out;
     serializeJson(d, out);
@@ -2966,6 +3102,7 @@ void webSetup() {
     if (web.hasArg("tswap")) cfg.tswap = web.arg("tswap").toInt();
     if (web.hasArg("tfx")) cfg.tfx = web.arg("tfx").toInt();
     if (web.hasArg("tfy")) cfg.tfy = web.arg("tfy").toInt();
+    if (web.hasArg("be")) { flushBE = web.arg("be").toInt(); prefs.putBool("flushbe", flushBE); }
     if (web.hasArg("spi")) prefs.putUChar("spi", Px::imin(80, Px::imax(20, web.arg("spi").toInt())));
     saveCfg();
     dirty = true;
@@ -3109,6 +3246,7 @@ void setup() {
   fb = bg = shown = bufA = gfx->getFramebuffer();
   bufB = (uint16_t *)ps_malloc(NPIX * 2);
   panelMux = xSemaphoreCreateMutex();
+  beBuf = (uint16_t *)heap_caps_malloc(W * 16 * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
   xTaskCreatePinnedToCore(flushTask, "flush", 4096, nullptr, 2, &flushTaskH, 0);
   setBright(0);
 
@@ -3117,11 +3255,10 @@ void setup() {
   dimBg = (uint16_t *)ps_malloc(NPIX * 2);
   snap = (uint16_t *)ps_malloc(NPIX * 2);
   nbuf = (uint16_t *)ps_malloc(NPIX * 2);
-  cache = (uint16_t *)ps_malloc(NPIX * 2);
   iconSpr = (uint16_t *)ps_malloc(NAPPS * ICON_D * ICON_D * 2);
   iconA = (uint8_t *)ps_malloc(ICON_D * ICON_D);
   wallMask = (uint8_t *)ps_malloc(NPIX);
-  if (!bufB || !wall || !wallBlur || !dimBg || !snap || !nbuf || !cache || !iconSpr || !iconA || !wallMask) {
+  if (!bufB || !wall || !wallBlur || !dimBg || !snap || !nbuf || !iconSpr || !iconA || !wallMask) {
     setBright(150);
     showScreen("Помилка", "немає PSRAM: перевір PSRAM OPI", C_WARN);
     while (true) delay(1000);
@@ -3129,6 +3266,7 @@ void setup() {
 
   prefs.begin("esphub", false);
   loadCfg();
+  flushBE = prefs.getBool("flushbe", false);
   setenv("TZ", TZ_STR, 1);
   tzset();
 
@@ -3142,6 +3280,7 @@ void setup() {
   pmuRead();
   imuInit();
   touchInit();
+  xTaskCreatePinnedToCore(touchTask, "touch", 3072, nullptr, 3, nullptr, 0);
   rtcBoot();
 
   uint64_t chip = ESP.getEfuseMac();
