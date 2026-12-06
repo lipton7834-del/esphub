@@ -29,6 +29,7 @@
 #include <ESPmDNS.h>
 #include <HTTPClient.h>
 #include <esp_ota_ops.h>
+#include <driver/spi_master.h>
 
 // ===== configuration =====
 #if __has_include("build_config.h")
@@ -40,7 +41,7 @@
 #ifndef UPDATE_BASE
 #define UPDATE_BASE ""
 #endif
-#define FW_VERSION "2.1.1"
+#define FW_VERSION "2.2.0"
 #define TZ_STR "EET-2EEST,M3.5.0/3,M10.5.0/4"
 
 // ---------- pins / addresses ----------
@@ -928,22 +929,123 @@ int wrapText(const String &text, String *lines, int maxLines, int maxChars) {
   return n;
 }
 
+// ---------- own CO5300 QSPI driver: big DMA chunks, prepared while the previous one is sent ----------
+#define LCD_CHUNK_PX 8192
+spi_device_handle_t lcdDev = nullptr;
+bool ownDrv = false;
+uint16_t *dmaBuf[2] = {nullptr, nullptr};
+spi_transaction_ext_t lcdTr[2];
+
+void lcdTx(uint8_t cmd, const uint8_t *d, int n) {
+  spi_transaction_t t;
+  memset(&t, 0, sizeof(t));
+  t.cmd = 0x02;
+  t.addr = ((uint32_t)cmd) << 8;
+  t.length = n * 8;
+  if (n > 0 && n <= 4) {
+    t.flags = SPI_TRANS_USE_TXDATA;
+    memcpy(t.tx_data, d, n);
+  } else if (n > 4) {
+    t.tx_buffer = d;
+  }
+  spi_device_polling_transmit(lcdDev, &t);
+}
+void lcdWin(int x, int y, int w, int h) {
+  int x0 = x + 6, x1 = x + w - 1 + 6, y1 = y + h - 1;
+  uint8_t c[4] = {(uint8_t)(x0 >> 8), (uint8_t)x0, (uint8_t)(x1 >> 8), (uint8_t)x1};
+  lcdTx(0x2A, c, 4);
+  uint8_t r[4] = {(uint8_t)(y >> 8), (uint8_t)y, (uint8_t)(y1 >> 8), (uint8_t)y1};
+  lcdTx(0x2B, r, 4);
+}
+void lcdBlit(int x, int y, const uint16_t *src, int w, int h) {
+  lcdWin(x, y, w, h);
+  spi_device_acquire_bus(lcdDev, portMAX_DELAY);
+  size_t total = (size_t)w * h, done = 0;
+  int bi = 0, inflight = 0;
+  while (done < total) {
+    size_t n = total - done;
+    if (n > LCD_CHUNK_PX) n = LCD_CHUNK_PX;
+    if (inflight == 2) {
+      spi_transaction_t *r;
+      spi_device_get_trans_result(lcdDev, &r, portMAX_DELAY);
+      inflight--;
+    }
+    const uint32_t *s32 = (const uint32_t *)(src + done);
+    uint32_t *d32 = (uint32_t *)dmaBuf[bi];
+    size_t n2 = n / 2;
+    for (size_t i = 0; i < n2; i++) {
+      uint32_t v = s32[i];
+      d32[i] = ((v & 0x00FF00FFUL) << 8) | ((v >> 8) & 0x00FF00FFUL);
+    }
+    if (n & 1) {
+      uint16_t v = src[done + n - 1];
+      dmaBuf[bi][n - 1] = (v << 8) | (v >> 8);
+    }
+    bool last = done + n >= total;
+    spi_transaction_ext_t &t = lcdTr[bi];
+    memset(&t, 0, sizeof(t));
+    t.base.tx_buffer = dmaBuf[bi];
+    t.base.length = n * 16;
+    t.base.flags = SPI_TRANS_MODE_QIO | (last ? 0 : SPI_TRANS_CS_KEEP_ACTIVE);
+    if (done == 0) {
+      t.base.cmd = 0x32;
+      t.base.addr = 0x002C00;
+    } else {
+      t.base.flags |= SPI_TRANS_VARIABLE_CMD | SPI_TRANS_VARIABLE_ADDR | SPI_TRANS_VARIABLE_DUMMY;
+      t.command_bits = 0;
+      t.address_bits = 0;
+      t.dummy_bits = 0;
+    }
+    spi_device_queue_trans(lcdDev, &t.base, portMAX_DELAY);
+    inflight++;
+    done += n;
+    bi ^= 1;
+  }
+  while (inflight-- > 0) {
+    spi_transaction_t *r;
+    spi_device_get_trans_result(lcdDev, &r, portMAX_DELAY);
+  }
+  spi_device_release_bus(lcdDev);
+}
+bool lcdInitOwn(uint32_t hz) {
+  dmaBuf[0] = (uint16_t *)heap_caps_malloc(LCD_CHUNK_PX * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+  dmaBuf[1] = (uint16_t *)heap_caps_malloc(LCD_CHUNK_PX * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+  if (!dmaBuf[0] || !dmaBuf[1]) return false;
+  spi_device_interface_config_t dc;
+  memset(&dc, 0, sizeof(dc));
+  dc.command_bits = 8;
+  dc.address_bits = 24;
+  dc.mode = 0;
+  dc.clock_speed_hz = hz;
+  dc.spics_io_num = LCD_CS;
+  dc.queue_size = 3;
+  dc.flags = SPI_DEVICE_HALFDUPLEX;
+  return spi_bus_add_device(SPI2_HOST, &dc, &lcdDev) == ESP_OK;
+}
+
 void panelLock() { xSemaphoreTake(panelMux, portMAX_DELAY); }
 void panelUnlock() { xSemaphoreGive(panelMux); }
 void setBright(int b) {
   panelLock();
-  panel->setBrightness(b);
+  if (ownDrv) {
+    uint8_t v = (uint8_t)b;
+    lcdTx(0x51, &v, 1);
+  } else {
+    panel->setBrightness(b);
+  }
   panelUnlock();
 }
 void panelPower(bool on) {
   panelLock();
-  if (on) panel->displayOn();
+  if (ownDrv) lcdTx(on ? 0x29 : 0x28, nullptr, 0);
+  else if (on) panel->displayOn();
   else panel->displayOff();
   panelUnlock();
 }
 void panelBlit(int x, int y, uint16_t *p, int w, int h) {
   panelLock();
-  panel->draw16bitRGBBitmap(x, y, p, w, h);
+  if (ownDrv) lcdBlit(x, y, p, w, h);
+  else panel->draw16bitRGBBitmap(x, y, p, w, h);
   panelUnlock();
 }
 // second core sends finished frames to the display while the first one draws the next
@@ -961,7 +1063,9 @@ void waitFlush() {
 }
 // synchronous: show the current buffer now (keeps drawing into the same buffer)
 void blitFrame(uint16_t *src) {
-  if (flushBE && beBuf) {
+  if (ownDrv) {
+    panelBlit(0, 0, src, W, H);
+  } else if (flushBE && beBuf) {
     for (int y = 0; y < H; y += 16) {
       int n = Px::imin(16, H - y);
       const uint32_t *s32 = (const uint32_t *)(src + y * W);
@@ -2922,6 +3026,7 @@ String statusJson() {
   d["flush_ms"] = flushUs / 1000.0;
   d["draw_ms"] = drawUs / 1000.0;
   d["spi"] = prefs.getUChar("spi", 40);
+  d["drv"] = ownDrv ? "own" : "lib";
   d["bright"] = cfg.bright;
   d["rssi"] = WiFi.RSSI();
   d["ip"] = WiFi.localIP().toString();
@@ -3106,6 +3211,7 @@ void webSetup() {
     if (web.hasArg("tswap")) cfg.tswap = web.arg("tswap").toInt();
     if (web.hasArg("tfx")) cfg.tfx = web.arg("tfx").toInt();
     if (web.hasArg("tfy")) cfg.tfy = web.arg("tfy").toInt();
+    if (web.hasArg("drv")) prefs.putUChar("drv", web.arg("drv").toInt() ? 1 : 0);
     if (web.hasArg("be")) { flushBE = web.arg("be").toInt(); prefs.putBool("flushbe", flushBE); }
     if (web.hasArg("spi")) prefs.putUChar("spi", Px::imin(80, Px::imax(20, web.arg("spi").toInt())));
     saveCfg();
@@ -3246,6 +3352,11 @@ void setup() {
     Serial.println("Display init failed");
     while (true) delay(1000);
   }
+  Preferences dp;
+  dp.begin("esphub", true);
+  bool wantOwn = dp.getUChar("drv", 0) == 1;
+  dp.end();
+  if (wantOwn) ownDrv = lcdInitOwn(spiHz);
   gfx->setUTF8Print(true);
   fb = bg = shown = bufA = gfx->getFramebuffer();
   bufB = (uint16_t *)ps_malloc(NPIX * 2);
