@@ -2,7 +2,7 @@ name: build firmware
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
     paths: ["firmware/**", ".github/workflows/build.yml"]
   workflow_dispatch:
 
@@ -31,7 +31,7 @@ jobs:
           arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
           arduino-cli core update-index
           arduino-cli core install esp32:esp32@3.3.12
-          arduino-cli lib install "GFX Library for Arduino@1.7.0" "U8g2" "WiFiManager" "PubSubClient" "ArduinoJson"
+          arduino-cli lib install "GFX Library for Arduino@1.7.0" "U8g2" "WiFiManager" "ArduinoJson"
 
       - name: Generate build_config.h
         env:
@@ -61,6 +61,7 @@ jobs:
           cat release/version.txt
 
       - name: Publish release
+        if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.meta.outputs.version }}
