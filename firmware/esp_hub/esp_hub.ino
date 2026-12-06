@@ -125,6 +125,7 @@ struct Gest {
   uint32_t t0 = 0, lt = 0;
   float vx = 0, vy = 0;
 };
+struct TSample { bool p; int16_t x, y; uint32_t t; };
 struct TimerState { int setMin = 5; bool running = false, done = false; uint32_t endAt = 0, remain = 0; };
 
 // small pixel helpers (static members: no prototypes needed)
@@ -424,7 +425,6 @@ bool touchReadHW(int &x, int &y) {
   tpDown = true;
   return true;
 }
-struct TSample { bool p; int16_t x, y; uint32_t t; };
 TSample tq[64];
 volatile int tqHead = 0, tqTail = 0;
 portMUX_TYPE tqMux = portMUX_INITIALIZER_UNLOCKED;
