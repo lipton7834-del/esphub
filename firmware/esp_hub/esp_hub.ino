@@ -40,7 +40,7 @@
 #ifndef UPDATE_BASE
 #define UPDATE_BASE ""
 #endif
-#define FW_VERSION "2.1.0"
+#define FW_VERSION "2.1.1"
 #define TZ_STR "EET-2EEST,M3.5.0/3,M10.5.0/4"
 
 // ---------- pins / addresses ----------
@@ -1154,7 +1154,9 @@ void powerTick(uint32_t now) {
   Screen *s = top();
   int tgt = s->brightOverride() >= 0 ? s->brightOverride() : cfg.bright;
   bool lock = s->keepAwake() || tmr.done || gs.down || portalActive;
-  uint32_t idle = now - lastInput, to = (uint32_t)cfg.timeout * 1000;
+  // signed: lastInput can be a few ms newer than the loop's "now"
+  int32_t idle = (int32_t)(millis() - lastInput), to = (int32_t)cfg.timeout * 1000;
+  if (idle < 0) idle = 0;
   if (!lock && idle > to) {
     sleepScreen();
     return;
@@ -1305,7 +1307,8 @@ void compose(float e) {
   }
 }
 void transStep(uint32_t now) {
-  float e = (now - tr.t0) / (float)tr.dur;
+  float e = (int32_t)(millis() - tr.t0) / (float)tr.dur;
+  if (e < 0) e = 0;
   if (e >= 1) e = 1;
   compose(Px::ease(e));
   presentAsync();
@@ -1361,7 +1364,7 @@ void gestureFeed(bool p, int x, int y, uint32_t now) {
     gs.ly = gs.y = y;
     gs.lt = now;
     if (!gs.moved && (abs(x - gs.x0) > 12 || abs(y - gs.y0) > 12)) gs.moved = true;
-    if (!gs.moved && !gs.longDone && now - gs.t0 > 600) {
+    if (!gs.moved && !gs.longDone && (int32_t)(now - gs.t0) > 600) {
       gs.longDone = true;
       if (!gs.edge) top()->onLong(x, y);
     }
@@ -1403,7 +1406,7 @@ void inputTick(uint32_t now) {
       any = true;
       gestureFeed(ts.p, ts.x, ts.y, ts.t);
     }
-    if (!any && gs.down && !gs.ignore && !gs.moved && !gs.longDone && now - gs.t0 > 600) {
+    if (!any && gs.down && !gs.ignore && !gs.moved && !gs.longDone && (int32_t)(millis() - gs.t0) > 600) {
       gs.longDone = true;  // finger resting: long press
       if (!gs.edge) top()->onLong(gs.x, gs.y);
     }
@@ -2002,7 +2005,7 @@ class HubScreen : public Screen {
   void openApp(int k, int x, int y) { navPush(appScr[k], TR_ZOOM_IN, x, y); }
   bool tick(uint32_t t) {
     if (dragging || !anim) return false;
-    float dt = Px::clampf((t - lastT) / 1000.0f, 0, 0.05f);
+    float dt = Px::clampf((int32_t)(t - lastT) / 1000.0f, 0, 0.05f);
     lastT = t;
     if (!hasTarget && fabsf(vel) > 40) {
       rot += vel * dt;
@@ -2185,7 +2188,7 @@ class ListScreen : public Screen {
   }
   bool tick(uint32_t now) {
     if (dragging || !anim) { lastT = now; return false; }
-    float dt = Px::clampf((now - lastT) / 1000.0f, 0, 0.05f);
+    float dt = Px::clampf((int32_t)(now - lastT) / 1000.0f, 0, 0.05f);
     lastT = now;
     float mx = maxScroll();
     if (scroll < 0 || scroll > mx) {
@@ -3028,6 +3031,7 @@ void webSetup() {
     web.send(200, "text/plain", "ok");
   });
   web.on("/bench", []() {
+    wakeScreen();
     waitFlush();
     JsonDocument d;
     uint32_t t = micros();
