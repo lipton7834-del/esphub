@@ -53,7 +53,7 @@
 #ifndef UPDATE_BASE
 #define UPDATE_BASE ""
 #endif
-#define FW_VERSION  "1.3.0"
+#define FW_VERSION  "1.3.1"
 
 struct Cell { int8_t r, j; };
 enum AppId { APP_HOME = 0, APP_MESSAGE, APP_MAZE, APP_COUNT };
@@ -257,6 +257,7 @@ void drawHome() {
   textCenter(buf, CY - 120, u8g2_font_unifont_t_cyrillic, 1, wifi ? C_ACCENT : C_WARN);
 
   drawBatteryIcon(CX - 45, CY + 110);
+  textCenter("v" FW_VERSION, CY + 175, u8g2_font_unifont_t_cyrillic, 1, C_DIM);
   gfx->flush();
 }
 
