@@ -1,0 +1,71 @@
+name: build firmware
+
+on:
+  push:
+    branches: [main]
+    paths: ["firmware/**", ".github/workflows/build.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: arduino/setup-arduino-cli@v2
+
+      - name: Cache Arduino core and libraries
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.arduino15
+            ~/Arduino/libraries
+          key: arduino-esp32-3.3.12-v1
+
+      - name: Install ESP32 core and libraries
+        run: |
+          arduino-cli config init --overwrite
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.3.12
+          arduino-cli lib install "GFX Library for Arduino@1.7.0" "U8g2" "WiFiManager" "PubSubClient" "ArduinoJson"
+
+      - name: Generate build_config.h
+        env:
+          OTA_PASS: ${{ secrets.OTA_PASS }}
+        run: |
+          {
+            echo "#pragma once"
+            echo "#define UPDATE_BASE \"https://github.com/${{ github.repository }}/releases/latest/download/\""
+            if [ -n "$OTA_PASS" ]; then echo "#define OTA_PASS \"$OTA_PASS\""; fi
+          } > firmware/esp_hub/build_config.h
+
+      - name: Compile
+        run: |
+          arduino-cli compile \
+            --fqbn "esp32:esp32:esp32s3:CDCOnBoot=cdc,FlashSize=16M,PartitionScheme=app3M_fat9M_16MB,PSRAM=opi" \
+            --output-dir build firmware/esp_hub
+
+      - name: Prepare release files
+        id: meta
+        run: |
+          VER=$(grep -oP '#define FW_VERSION\s+"\K[^"]+' firmware/esp_hub/esp_hub.ino)
+          MD5=$(md5sum build/esp_hub.ino.bin | cut -d' ' -f1)
+          mkdir -p release
+          cp build/esp_hub.ino.bin release/
+          echo "$VER $MD5" > release/version.txt
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          cat release/version.txt
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.meta.outputs.version }}
+          name: EspHub ${{ steps.meta.outputs.version }}
+          make_latest: true
+          files: |
+            release/esp_hub.ino.bin
+            release/version.txt
