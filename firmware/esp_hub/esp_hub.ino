@@ -41,7 +41,7 @@
 #ifndef UPDATE_BASE
 #define UPDATE_BASE ""
 #endif
-#define FW_VERSION "2.2.0"
+#define FW_VERSION "2.2.1"
 #define TZ_STR "EET-2EEST,M3.5.0/3,M10.5.0/4"
 
 // ---------- pins / addresses ----------
@@ -1662,6 +1662,19 @@ bool hitsWall(float x, float y) {
   }
   return false;
 }
+// direction pointing away from the wall the ball touches at (x, y)
+bool contactNormal(float x, float y, float &nx, float &ny) {
+  float sx = 0, sy = 0;
+  for (int k = 0; k < 16; k++) {
+    int px = (int)(x + cosT[k] * (BALL_R + 0.5f)), py = (int)(y + sinT[k] * (BALL_R + 0.5f));
+    if (px < 0 || py < 0 || px >= W || py >= H || wallMask[py * W + px]) { sx -= cosT[k]; sy -= sinT[k]; }
+  }
+  float m = hypotf(sx, sy);
+  if (m < 0.01f) return false;
+  nx = sx / m;
+  ny = sy / m;
+  return true;
+}
 void drawBall() {
   static uint16_t tmp[80 * 80];
   int nx = (int)lroundf(bx), ny = (int)lroundf(by);
@@ -1870,13 +1883,23 @@ void mazeLoop() {
   if (sp > 450) { vx *= 450 / sp; vy *= 450 / sp; }
   float mx = vx * dt, my = vy * dt;
   int steps = Px::imax(1, (int)ceilf(fmaxf(fabsf(mx), fabsf(my))));
+  float sx = mx / steps, sy = my / steps;
   for (int i = 0; i < steps; i++) {
-    float nx = bx + mx / steps;
-    if (hitsWall(nx, by)) { vx = -vx * 0.3f; mx = 0; }
-    else bx = nx;
-    float ny = by + my / steps;
-    if (hitsWall(bx, ny)) { vy = -vy * 0.3f; my = 0; }
-    else by = ny;
+    if (!hitsWall(bx + sx, by + sy)) { bx += sx; by += sy; continue; }
+    float nx, ny;
+    if (contactNormal(bx + sx, by + sy, nx, ny)) {
+      // drop only the part of the motion that goes into the wall: the ball slides along it
+      float vn = vx * nx + vy * ny;
+      if (vn < 0) { vx -= 1.25f * vn * nx; vy -= 1.25f * vn * ny; }
+      float sn = sx * nx + sy * ny;
+      if (sn < 0) { sx -= sn * nx; sy -= sn * ny; }
+      if (!hitsWall(bx + sx, by + sy)) { bx += sx; by += sy; continue; }
+    }
+    // tight corner: move along whichever axis is free
+    if (!hitsWall(bx + sx, by)) bx += sx;
+    else { sx = 0; vx *= -0.2f; }
+    if (!hitsWall(bx, by + sy)) by += sy;
+    else { sy = 0; vy *= -0.2f; }
   }
   drawBall();
   if (hypotf(bx - CX, by - CY) < ringR[1] - BALL_R - 4) {
