@@ -41,7 +41,7 @@
 #ifndef UPDATE_BASE
 #define UPDATE_BASE ""
 #endif
-#define FW_VERSION "2.3.0"
+#define FW_VERSION "2.3.1"
 #define DBG(m) do { Serial.printf("[boot %lu] %s\n", (unsigned long)millis(), m); Serial.flush(); } while (0)
 #define TZ_STR "EET-2EEST,M3.5.0/3,M10.5.0/4"
 
@@ -1045,6 +1045,32 @@ void lcdBlit(int x, int y, const uint16_t *src, int w, int h) {
   }
   spi_device_release_bus(lcdDev);
 }
+// library path: turn the frame into a PSRAM buffer, then send it as usual
+uint16_t *rotBuf = nullptr;
+void rotateInto(const uint16_t *src, uint16_t *dst, float ang) {
+  float c = cosf(ang), sn = sinf(ang);
+  int32_t stx = (int32_t)(c * 65536.0f), sty = (int32_t)(-sn * 65536.0f);
+  for (int py = 0; py < H; py++) {
+    uint16_t *o = dst + py * W;
+    float dy = py + 0.5f - CY, hw2 = 233.0f * 233.0f - dy * dy;
+    int xa = 0, xb = 0;
+    if (hw2 > 0) {
+      float hw = sqrtf(hw2);
+      xa = Px::imax(0, (int)(CX - hw));
+      xb = Px::imin(W, (int)(CX + hw) + 1);
+    }
+    if (xa > 0) memset(o, 0, xa * 2);
+    if (xb < W) memset(o + xb, 0, (W - xb) * 2);
+    float dx0 = xa + 0.5f - CX;
+    int32_t qx = (int32_t)((CX + c * dx0 + sn * dy) * 65536.0f), qy = (int32_t)((CY - sn * dx0 + c * dy) * 65536.0f);
+    for (int px = xa; px < xb; px++) {
+      int ix = qx >> 16, iy = qy >> 16;
+      o[px] = ((unsigned)ix < (unsigned)W && (unsigned)iy < (unsigned)H) ? src[iy * W + ix] : 0;
+      qx += stx;
+      qy += sty;
+    }
+  }
+}
 // whole frame turned by `ang` around the centre (nearest pixel), only inside the round glass
 void lcdBlitRot(const uint16_t *src, float ang) {
   const int ROWS = 16;
@@ -1170,6 +1196,9 @@ void blitFrame(uint16_t *src) {
     } else {
       panelBlit(0, 0, src, W, H);
     }
+  } else if (rotBuf && fabsf(dispAng) > 0.002f) {
+    rotateInto(src, rotBuf, dispAng);
+    panelBlit(0, 0, rotBuf, W, H);
   } else if (flushBE && beBuf) {
     for (int y = 0; y < H; y += 16) {
       int n = Px::imin(16, H - y);
@@ -3441,7 +3470,7 @@ void orientTick(uint32_t now) {
   static bool turning = false;
   if (!screenOn || now - last < 40) return;
   last = now;
-  bool lock = top()->lockOrient() || !cfg.autorot || !ownDrv || !imuOk;
+  bool lock = top()->lockOrient() || !cfg.autorot || (!ownDrv && !rotBuf) || !imuOk;
   float target;
   if (lock) {
     target = 0;
@@ -3552,12 +3581,13 @@ void setup() {
   }
   Preferences dp;
   dp.begin("esphub", true);
-  bool wantOwn = dp.getUChar("drv", 1) == 1;
+  bool wantOwn = dp.getUChar("drv", 0) == 1;
   dp.end();
   if (wantOwn) ownDrv = lcdInitOwn(spiHz);
   gfx->setUTF8Print(true);
   fb = bg = shown = bufA = gfx->getFramebuffer();
   bufB = (uint16_t *)ps_malloc(NPIX * 2);
+  rotBuf = (uint16_t *)ps_malloc(NPIX * 2);
   panelMux = xSemaphoreCreateMutex();
   beBuf = (uint16_t *)heap_caps_malloc(W * 16 * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
   xTaskCreatePinnedToCore(flushTask, "flush", 4096, nullptr, 2, &flushTaskH, 0);
