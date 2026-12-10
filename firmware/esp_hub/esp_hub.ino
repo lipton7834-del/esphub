@@ -41,7 +41,8 @@
 #ifndef UPDATE_BASE
 #define UPDATE_BASE ""
 #endif
-#define FW_VERSION "2.2.1"
+#define FW_VERSION "2.2.2"
+#define DBG(m) do { Serial.printf("[boot %lu] %s\n", (unsigned long)millis(), m); Serial.flush(); } while (0)
 #define TZ_STR "EET-2EEST,M3.5.0/3,M10.5.0/4"
 
 // ---------- pins / addresses ----------
@@ -3362,8 +3363,11 @@ void services(uint32_t now) {
 // Setup / loop
 // ======================================================================
 void setup() {
-  bootGuardBegin();
   Serial.begin(115200);
+  delay(400);
+  Serial.printf("\n[boot] EspHub %s, reset reason %d\n", FW_VERSION, (int)esp_reset_reason());
+  bootGuardBegin();
+  DBG("guard ok");
   Wire.begin(I2C_SDA, I2C_SCL, 400000);
   pinMode(BOOT_BTN, INPUT_PULLUP);
 
@@ -3371,6 +3375,7 @@ void setup() {
   sp.begin("esphub", true);
   uint32_t spiHz = (uint32_t)sp.getUChar("spi", 40) * 1000000UL;
   sp.end();
+  DBG("gfx begin");
   if (!gfx->begin(spiHz)) {
     Serial.println("Display init failed");
     while (true) delay(1000);
@@ -3402,6 +3407,7 @@ void setup() {
     while (true) delay(1000);
   }
 
+  DBG("psram ok");
   prefs.begin("esphub", false);
   loadCfg();
   flushBE = prefs.getBool("flushbe", false);
@@ -3414,11 +3420,14 @@ void setup() {
   for (int b = 0; b <= cfg.bright; b += 8) { setBright(b); delay(4); }
   curBright = cfg.bright;
 
+  DBG("splash shown");
   pmuInit();
   pmuRead();
+  DBG("pmu ok");
   imuInit();
   touchInit();
   xTaskCreatePinnedToCore(touchTask, "touch", 3072, nullptr, 3, nullptr, 0);
+  DBG("touch ok");
   rtcBoot();
 
   uint64_t chip = ESP.getEfuseMac();
@@ -3428,15 +3437,19 @@ void setup() {
   devName = prefs.getString("name", devId);
   apName = "EspHub-" + devId.substring(4);
 
+  DBG("rtc ok");
   sdOk = sdMount(false);
 
+  DBG("sd done");
   makeWallpaper(cfg.wallId == 3 ? 3 : cfg.wallId);
+  DBG("wallpaper ok");
   buildIcons();
   ringR[0] = 0;
   ringR[1] = 36;
   for (int r = 2; r <= RINGS; r++) ringR[r] = ringR[1] + (r - 1) * (218 - ringR[1]) / (RINGS - 1);
   makeBallSprite();
 
+  DBG("icons ok");
   scrFace = new FaceScreen();
   scrHub = new HubScreen();
   scrQuick = new QuickScreen();
@@ -3453,6 +3466,7 @@ void setup() {
   appScr[6] = new MsgsScreen();
   appScr[7] = scrAbout;
 
+  DBG("screens ok");
   webSetup();
   bool resetWifi = digitalRead(BOOT_BTN) == LOW;
   if (cfg.wifi || resetWifi) {
@@ -3465,6 +3479,7 @@ void setup() {
   if ((cfg.wifi && !wifiSaved()) || resetWifi) startPortal();
   else web.begin();
 
+  DBG("wifi started");
   stackS[0] = scrFace;
   stackT[0] = TR_NONE;
   depth = 1;
@@ -3472,10 +3487,18 @@ void setup() {
   if (portalActive) navPush(scrWifi, TR_NONE, CX, CY);
   lastInput = millis();
   dirty = true;
+  DBG("setup done");
 }
 
 void loop() {
   uint32_t now = millis();
+  static uint32_t lastAlive = 0;
+  if (now - lastAlive > 5000) {
+    lastAlive = now;
+    Serial.printf("[alive] up %lus heap %u psram %u screen %d wifi %d ip %s bat %d%% %dmV\n", (unsigned long)(now / 1000),
+                  (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram(), (int)screenOn, (int)WiFi.status(),
+                  WiFi.localIP().toString().c_str(), bat.pct, bat.mv);
+  }
   bootGuardTick();
   services(now);
   inputTick(now);
