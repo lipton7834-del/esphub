@@ -41,7 +41,7 @@
 #ifndef UPDATE_BASE
 #define UPDATE_BASE ""
 #endif
-#define FW_VERSION "2.2.3"
+#define FW_VERSION "2.2.4"
 #define DBG(m) do { Serial.printf("[boot %lu] %s\n", (unsigned long)millis(), m); Serial.flush(); } while (0)
 #define TZ_STR "EET-2EEST,M3.5.0/3,M10.5.0/4"
 
@@ -208,7 +208,7 @@ Battery bat;
 TimerState tmr;
 String devId, devName, apName;
 bool sdOk = false, dirty = true, screenOn = true, tpOk = false, rtcOk = false;
-bool portalActive = false, otaStarted = false, sntpStarted = false, rtcSyncPending = false;
+bool wifiBroken = false, portalActive = false, otaStarted = false, sntpStarted = false, rtcSyncPending = false;
 uint32_t lastInput = 0, portalStart = 0;
 int curBright = 0;
 
@@ -1180,8 +1180,16 @@ bool wifiSaved() {
   return conf.sta.ssid[0] != 0;
 }
 void wifiOn() {
-  if (WiFi.getMode() != WIFI_OFF) return;
-  WiFi.mode(WIFI_STA);
+  if (wifiBroken || WiFi.getMode() != WIFI_OFF) return;
+  Serial.printf("[wifi] heap %u, internal free %u, largest block %u\n", (unsigned)ESP.getFreeHeap(),
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+  if (!WiFi.mode(WIFI_STA)) {
+    // keep working as an offline watch instead of crashing in the network stack
+    Serial.println("[wifi] WiFi.mode(STA) FAILED, running offline");
+    wifiBroken = true;
+    return;
+  }
+  Serial.println("[wifi] mode STA ok");
   WiFi.setAutoReconnect(true);
   WiFi.setSleep(true);
   if (!sntpStarted) {
@@ -1203,7 +1211,7 @@ void applyWifi() {
   else wifiOff();
 }
 void startPortal() {
-  if (portalActive) return;
+  if (portalActive || wifiBroken) return;
   if (WiFi.getMode() == WIFI_OFF) wifiOn();
   web.stop();
   wm.setConfigPortalBlocking(false);
@@ -3397,6 +3405,7 @@ void setup() {
   bootGuardBegin();
   DBG("guard ok");
   i2cMux = xSemaphoreCreateMutex();
+  Network.begin();  // TCP/IP stack up even if Wi-Fi later fails
   Wire.begin(I2C_SDA, I2C_SCL, 400000);
   Wire.setTimeOut(50);
   pinMode(BOOT_BTN, INPUT_PULLUP);
@@ -3511,8 +3520,8 @@ void setup() {
       while (digitalRead(BOOT_BTN) == LOW) delay(10);
     }
   }
-  if ((cfg.wifi && !wifiSaved()) || resetWifi) startPortal();
-  else web.begin();
+  if (!wifiBroken && ((cfg.wifi && !wifiSaved()) || resetWifi)) startPortal();
+  else if (!wifiBroken) web.begin();
 
   DBG("wifi started");
   stackS[0] = scrFace;
