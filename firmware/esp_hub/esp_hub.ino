@@ -41,7 +41,7 @@
 #ifndef UPDATE_BASE
 #define UPDATE_BASE ""
 #endif
-#define FW_VERSION "2.2.4"
+#define FW_VERSION "2.3.0"
 #define DBG(m) do { Serial.printf("[boot %lu] %s\n", (unsigned long)millis(), m); Serial.flush(); } while (0)
 #define TZ_STR "EET-2EEST,M3.5.0/3,M10.5.0/4"
 
@@ -117,6 +117,7 @@ struct Settings {
   bool anim = true;
   uint8_t wallId = 0;
   bool tswap = false, tfx = false, tfy = false;
+  bool autorot = true;
 };
 enum TransType { TR_NONE, TR_SLIDE_L, TR_SLIDE_R, TR_SLIDE_D, TR_SLIDE_U, TR_ZOOM_IN, TR_ZOOM_OUT, TR_FADE };
 struct Trans { bool active = false; uint8_t type = TR_NONE; uint32_t t0 = 0, dur = 260; int px = CX, py = CY; };
@@ -175,6 +176,7 @@ class Screen {
   virtual bool keepAwake() { return false; }
   virtual bool handlesBoot() { return false; }
   virtual int brightOverride() { return -1; }
+  virtual bool lockOrient() { return false; }
 };
 
 // ======================================================================
@@ -186,6 +188,7 @@ FastCanvas *gfx = new FastCanvas(W, H, panel);
 uint16_t *bufA, *bufB, *shown;
 SemaphoreHandle_t panelMux;
 SemaphoreHandle_t i2cMux = nullptr;
+volatile float dispAng = 0;  // radians: the UI is turned by this angle on the glass so it stays upright
 TaskHandle_t flushTaskH;
 volatile bool flushBusy = false;
 uint16_t *volatile flushSrc = nullptr;
@@ -450,6 +453,12 @@ bool touchReadHW(int &x, int &y) {
   if (cfg.tswap) { int t = rx; rx = ry; ry = t; }
   if (cfg.tfx) rx = W - 1 - rx;
   if (cfg.tfy) ry = H - 1 - ry;
+  float a = dispAng;
+  if (a != 0) {
+    float c = cosf(a), sn = sinf(a), dx = rx + 0.5f - CX, dy = ry + 0.5f - CY;
+    rx = (int)(CX + c * dx + sn * dy);
+    ry = (int)(CY - sn * dx + c * dy);
+  }
   tpX = x = Px::imin(W - 1, Px::imax(0, rx));
   tpY = y = Px::imin(H - 1, Px::imax(0, ry));
   tpDown = true;
@@ -1036,6 +1045,66 @@ void lcdBlit(int x, int y, const uint16_t *src, int w, int h) {
   }
   spi_device_release_bus(lcdDev);
 }
+// whole frame turned by `ang` around the centre (nearest pixel), only inside the round glass
+void lcdBlitRot(const uint16_t *src, float ang) {
+  const int ROWS = 16;
+  float c = cosf(ang), sn = sinf(ang);
+  int32_t stx = (int32_t)(c * 65536.0f), sty = (int32_t)(-sn * 65536.0f);
+  lcdWin(0, 0, W, H);
+  spi_device_acquire_bus(lcdDev, portMAX_DELAY);
+  int bi = 0, inflight = 0;
+  for (int y0 = 0; y0 < H; y0 += ROWS) {
+    int n = Px::imin(ROWS, H - y0);
+    if (inflight == 2) {
+      spi_transaction_t *r;
+      spi_device_get_trans_result(lcdDev, &r, portMAX_DELAY);
+      inflight--;
+    }
+    uint16_t *out = dmaBuf[bi];
+    for (int r = 0; r < n; r++) {
+      int py = y0 + r;
+      uint16_t *o = out + r * W;
+      float dy = py + 0.5f - CY, hw2 = 233.0f * 233.0f - dy * dy;
+      int xa = 0, xb = 0;
+      if (hw2 > 0) {
+        float hw = sqrtf(hw2);
+        xa = Px::imax(0, (int)(CX - hw));
+        xb = Px::imin(W, (int)(CX + hw) + 1);
+      }
+      if (xa > 0) memset(o, 0, xa * 2);
+      if (xb < W) memset(o + xb, 0, (W - xb) * 2);
+      float dx0 = xa + 0.5f - CX;
+      int32_t qx = (int32_t)((CX + c * dx0 + sn * dy) * 65536.0f), qy = (int32_t)((CY - sn * dx0 + c * dy) * 65536.0f);
+      for (int px = xa; px < xb; px++) {
+        int ix = qx >> 16, iy = qy >> 16;
+        uint16_t v = ((unsigned)ix < (unsigned)W && (unsigned)iy < (unsigned)H) ? src[iy * W + ix] : 0;
+        o[px] = (uint16_t)((v << 8) | (v >> 8));
+        qx += stx;
+        qy += sty;
+      }
+    }
+    bool last = y0 + n >= H;
+    spi_transaction_ext_t &t = lcdTr[bi];
+    memset(&t, 0, sizeof(t));
+    t.base.tx_buffer = out;
+    t.base.length = n * W * 16;
+    t.base.flags = SPI_TRANS_MODE_QIO | (last ? 0 : SPI_TRANS_CS_KEEP_ACTIVE);
+    if (y0 == 0) {
+      t.base.cmd = 0x32;
+      t.base.addr = 0x002C00;
+    } else {
+      t.base.flags |= SPI_TRANS_VARIABLE_CMD | SPI_TRANS_VARIABLE_ADDR | SPI_TRANS_VARIABLE_DUMMY;
+    }
+    spi_device_queue_trans(lcdDev, &t.base, portMAX_DELAY);
+    inflight++;
+    bi ^= 1;
+  }
+  while (inflight-- > 0) {
+    spi_transaction_t *r;
+    spi_device_get_trans_result(lcdDev, &r, portMAX_DELAY);
+  }
+  spi_device_release_bus(lcdDev);
+}
 bool lcdInitOwn(uint32_t hz) {
   dmaBuf[0] = (uint16_t *)heap_caps_malloc(LCD_CHUNK_PX * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
   dmaBuf[1] = (uint16_t *)heap_caps_malloc(LCD_CHUNK_PX * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
@@ -1093,7 +1162,14 @@ void waitFlush() {
 // synchronous: show the current buffer now (keeps drawing into the same buffer)
 void blitFrame(uint16_t *src) {
   if (ownDrv) {
-    panelBlit(0, 0, src, W, H);
+    float a = dispAng;
+    if (fabsf(a) > 0.002f) {
+      panelLock();
+      lcdBlitRot(src, a);
+      panelUnlock();
+    } else {
+      panelBlit(0, 0, src, W, H);
+    }
   } else if (flushBE && beBuf) {
     for (int y = 0; y < H; y += 16) {
       int n = Px::imin(16, H - y);
@@ -1157,6 +1233,7 @@ void loadCfg() {
   cfg.anim = prefs.getBool("anim", true);
   cfg.wallId = prefs.getUChar("wall", 0) % 4;
   cfg.tswap = prefs.getBool("tswap", false);
+  cfg.autorot = prefs.getBool("autorot", true);
   cfg.tfx = prefs.getBool("tfx", false);
   cfg.tfy = prefs.getBool("tfy", false);
 }
@@ -1170,6 +1247,7 @@ void saveCfg() {
   prefs.putBool("anim", cfg.anim);
   prefs.putUChar("wall", cfg.wallId);
   prefs.putBool("tswap", cfg.tswap);
+  prefs.putBool("autorot", cfg.autorot);
   prefs.putBool("tfx", cfg.tfx);
   prefs.putBool("tfy", cfg.tfy);
 }
@@ -1577,6 +1655,8 @@ float ringR[RINGS + 1];
 uint8_t openIn[RINGS][24], openCW[RINGS][24], visited[RINGS][24];
 bool mazeAbort = false;
 
+void loadTilt();
+bool imuAccel(float &ax, float &ay);
 void bgService() {
   web.handleClient();
   if (otaStarted) ArduinoOTA.handle();
@@ -2439,10 +2519,10 @@ class SettingsScreen : public ListScreen {
  public:
   const char *name() { return "settings"; }
   const char *header() { return "Налаштування"; }
-  int count() { return 11; }
+  int count() { return 12; }
   String title(int i) {
-    static const char *T[11] = {"Яскравість", "Вимкнення екрана", "Завжди на екрані", "Циферблат", "Шпалери", "Wi-Fi",
-                                "Налаштувати Wi-Fi", "Економія енергії", "Анімації", "Про пристрій", "Перезавантажити"};
+    static const char *T[12] = {"Яскравість", "Вимкнення екрана", "Завжди на екрані", "Циферблат", "Шпалери", "Wi-Fi",
+                                "Налаштувати Wi-Fi", "Економія енергії", "Анімації", "Автоповорот", "Про пристрій", "Перезавантажити"};
     return T[i];
   }
   String sub(int i) {
@@ -2456,7 +2536,8 @@ class SettingsScreen : public ListScreen {
       case 6: return "через телефон";
       case 7: return cfg.saver ? "Wi-Fi спить з екраном" : "вимкнено";
       case 8: return onOff(cfg.anim);
-      case 9: return "версія " FW_VERSION;
+      case 9: return cfg.autorot ? "за нахилом" : "вимкнено";
+      case 10: return "версія " FW_VERSION;
       default: return "";
     }
   }
@@ -2483,8 +2564,12 @@ class SettingsScreen : public ListScreen {
       case 6: navPush(scrWifi, TR_SLIDE_L, x, y); return;
       case 7: cfg.saver = !cfg.saver; break;
       case 8: cfg.anim = !cfg.anim; break;
-      case 9: navPush(scrAbout, TR_SLIDE_L, x, y); return;
-      case 10:
+      case 9:
+        cfg.autorot = !cfg.autorot;
+        if (!cfg.autorot) dispAng = 0;
+        break;
+      case 10: navPush(scrAbout, TR_SLIDE_L, x, y); return;
+      case 11:
         showScreen("Перезапуск", "", C_ACCENT);
         delay(300);
         ESP.restart();
@@ -2784,6 +2869,7 @@ class LevelScreen : public Screen {
   float fx = 0, fy = 0;
   uint32_t last = 0;
   const char *name() { return "level"; }
+  bool lockOrient() { return true; }
   bool keepAwake() { return true; }
   void enter() {
     fx = fy = 0;
@@ -2842,6 +2928,7 @@ class LightScreen : public Screen {
 class MazeScreen : public Screen {
  public:
   const char *name() { return "maze"; }
+  bool lockOrient() { return true; }
   bool animated() { return false; }
   bool keepAwake() { return true; }
   bool handlesBoot() { return true; }
@@ -3087,6 +3174,7 @@ String statusJson() {
   d["draw_ms"] = drawUs / 1000.0;
   d["spi"] = prefs.getUChar("spi", 40);
   d["drv"] = ownDrv ? "own" : "lib";
+  d["angle"] = dispAng * RAD_TO_DEG;
   d["bright"] = cfg.bright;
   d["rssi"] = WiFi.RSSI();
   d["ip"] = WiFi.localIP().toString();
@@ -3271,6 +3359,7 @@ void webSetup() {
     if (web.hasArg("tswap")) cfg.tswap = web.arg("tswap").toInt();
     if (web.hasArg("tfx")) cfg.tfx = web.arg("tfx").toInt();
     if (web.hasArg("tfy")) cfg.tfy = web.arg("tfy").toInt();
+    if (web.hasArg("autorot")) { cfg.autorot = web.arg("autorot").toInt(); if (!cfg.autorot) dispAng = 0; }
     if (web.hasArg("drv")) prefs.putUChar("drv", web.arg("drv").toInt() ? 1 : 0);
     if (web.hasArg("be")) { flushBE = web.arg("be").toInt(); prefs.putBool("flushbe", flushBE); }
     if (web.hasArg("spi")) prefs.putUChar("spi", Px::imin(80, Px::imax(20, web.arg("spi").toInt())));
@@ -3343,6 +3432,48 @@ void otaSetup() {
   ArduinoOTA.onError([](ota_error_t e) { showScreen("Помилка", "оновлення не вдалося", C_WARN); dirty = true; });
   ArduinoOTA.begin();
   otaStarted = true;
+}
+
+// keep the UI upright however the puck is turned (tracked from the accelerometer)
+void orientTick(uint32_t now) {
+  static uint32_t last = 0;
+  static float drawnAng = 0;
+  static bool turning = false;
+  if (!screenOn || now - last < 40) return;
+  last = now;
+  bool lock = top()->lockOrient() || !cfg.autorot || !ownDrv || !imuOk;
+  float target;
+  if (lock) {
+    target = 0;
+  } else {
+    float ax, ay;
+    if (!imuAccel(ax, ay)) return;
+    float gx = ax * uRx + ay * uRy, gy = ax * uDx + ay * uDy;
+    if (hypotf(gx, gy) < 0.35f) return;  // lying flat: keep the last angle
+    target = atan2f(-gx, gy);
+  }
+  float d = target - dispAng;
+  while (d > PI) d -= 2 * PI;
+  while (d < -PI) d += 2 * PI;
+  if (lock) {
+    dispAng = target;
+  } else {
+    if (!turning && fabsf(d) > 0.06f) turning = true;  // ~3.5 deg dead band against jitter
+    if (turning) {
+      dispAng += d * 0.35f;
+      if (fabsf(d) < 0.01f) turning = false;
+    }
+  }
+  float a = dispAng;
+  while (a > PI) a -= 2 * PI;
+  while (a < -PI) a += 2 * PI;
+  dispAng = a;
+  float moved = fabsf(a - drawnAng);
+  if (moved > PI) moved = 2 * PI - moved;
+  if (moved > 0.008f) {
+    drawnAng = a;
+    dirty = true;
+  }
 }
 
 // ======================================================================
@@ -3421,7 +3552,7 @@ void setup() {
   }
   Preferences dp;
   dp.begin("esphub", true);
-  bool wantOwn = dp.getUChar("drv", 0) == 1;
+  bool wantOwn = dp.getUChar("drv", 1) == 1;
   dp.end();
   if (wantOwn) ownDrv = lcdInitOwn(spiHz);
   gfx->setUTF8Print(true);
@@ -3471,6 +3602,7 @@ void setup() {
       if (i2cProbe(a)) sc += " " + String(a, HEX);
     DBG(sc.c_str());
   }
+  loadTilt();
   DBG("touch ok");
   rtcBoot();
 
@@ -3547,6 +3679,7 @@ void loop() {
   bootGuardTick();
   services(now);
   inputTick(now);
+  orientTick(now);
   powerTick(now);
   if (!screenOn) {
     static int lastMin = -1;
