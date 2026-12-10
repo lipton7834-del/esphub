@@ -41,7 +41,7 @@
 #ifndef UPDATE_BASE
 #define UPDATE_BASE ""
 #endif
-#define FW_VERSION "2.2.2"
+#define FW_VERSION "2.2.3"
 #define DBG(m) do { Serial.printf("[boot %lu] %s\n", (unsigned long)millis(), m); Serial.flush(); } while (0)
 #define TZ_STR "EET-2EEST,M3.5.0/3,M10.5.0/4"
 
@@ -185,6 +185,7 @@ Arduino_CO5300 *panel = new Arduino_CO5300(bus, LCD_RST, 0, W, H, 6, 0, 0, 0);
 FastCanvas *gfx = new FastCanvas(W, H, panel);
 uint16_t *bufA, *bufB, *shown;
 SemaphoreHandle_t panelMux;
+SemaphoreHandle_t i2cMux = nullptr;
 TaskHandle_t flushTaskH;
 volatile bool flushBusy = false;
 uint16_t *volatile flushSrc = nullptr;
@@ -280,7 +281,14 @@ String badVersion() {
 // ======================================================================
 // I2C, battery, buttons, RTC
 // ======================================================================
-bool i2cRead(uint8_t addr, uint8_t reg, uint8_t *buf, uint8_t n) {
+// the I2C bus is shared by the main loop and the touch task: one user at a time
+void i2cLock() {
+  if (i2cMux) xSemaphoreTake(i2cMux, portMAX_DELAY);
+}
+void i2cUnlock() {
+  if (i2cMux) xSemaphoreGive(i2cMux);
+}
+bool i2cReadRaw(uint8_t addr, uint8_t reg, uint8_t *buf, uint8_t n) {
   Wire.beginTransmission(addr);
   Wire.write(reg);
   if (Wire.endTransmission(false) != 0) return false;
@@ -288,11 +296,26 @@ bool i2cRead(uint8_t addr, uint8_t reg, uint8_t *buf, uint8_t n) {
   for (int i = 0; i < n; i++) buf[i] = Wire.read();
   return true;
 }
+bool i2cRead(uint8_t addr, uint8_t reg, uint8_t *buf, uint8_t n) {
+  i2cLock();
+  bool ok = i2cReadRaw(addr, reg, buf, n);
+  i2cUnlock();
+  return ok;
+}
 void i2cWrite(uint8_t addr, uint8_t reg, uint8_t v) {
+  i2cLock();
   Wire.beginTransmission(addr);
   Wire.write(reg);
   Wire.write(v);
   Wire.endTransmission();
+  i2cUnlock();
+}
+bool i2cProbe(uint8_t addr) {
+  i2cLock();
+  Wire.beginTransmission(addr);
+  bool ok = Wire.endTransmission() == 0;
+  i2cUnlock();
+  return ok;
 }
 
 void pmuInit() {
@@ -337,6 +360,7 @@ void rtcWrite(time_t t) {
   if (!rtcOk) return;
   struct tm u;
   gmtime_r(&t, &u);
+  i2cLock();
   Wire.beginTransmission(RTC_ADDR);
   Wire.write(0x04);
   Wire.write(i2bcd(u.tm_sec));
@@ -347,10 +371,10 @@ void rtcWrite(time_t t) {
   Wire.write(i2bcd(u.tm_mon + 1));
   Wire.write(i2bcd(u.tm_year - 100));
   Wire.endTransmission();
+  i2cUnlock();
 }
 void rtcBoot() {
-  Wire.beginTransmission(RTC_ADDR);
-  rtcOk = Wire.endTransmission() == 0;
+  rtcOk = i2cProbe(RTC_ADDR);
   time_t t;
   if (rtcOk && rtcRead(t) && t > 1700000000) {
     struct timeval tv = {t, 0};
@@ -384,8 +408,7 @@ void touchInit() {
   delay(10);
   digitalWrite(TP_RST, HIGH);
   delay(80);
-  Wire.beginTransmission(TP_ADDR);
-  tpOk = Wire.endTransmission() == 0;
+  tpOk = i2cProbe(TP_ADDR);
 }
 bool touchStale(int &x, int &y) {
   if (tpDown && millis() - tpLastValid < 400) {
@@ -398,17 +421,22 @@ bool touchStale(int &x, int &y) {
 }
 bool touchReadHW(int &x, int &y) {
   uint8_t b[10];
+  i2cLock();
+  bool rd = false;
   Wire.beginTransmission(TP_ADDR);
   Wire.write(0xD0);
   Wire.write(0x00);
-  if (Wire.endTransmission(false) != 0) return touchStale(x, y);
-  if (Wire.requestFrom((uint16_t)TP_ADDR, (size_t)10) != 10) return touchStale(x, y);
-  for (int i = 0; i < 10; i++) b[i] = Wire.read();
-  Wire.beginTransmission(TP_ADDR);
-  Wire.write(0xD0);
-  Wire.write(0x00);
-  Wire.write(0xAB);
-  Wire.endTransmission();
+  if (Wire.endTransmission(false) == 0 && Wire.requestFrom((uint16_t)TP_ADDR, (size_t)10) == 10) {
+    for (int i = 0; i < 10; i++) b[i] = Wire.read();
+    Wire.beginTransmission(TP_ADDR);
+    Wire.write(0xD0);
+    Wire.write(0x00);
+    Wire.write(0xAB);
+    Wire.endTransmission();
+    rd = true;
+  }
+  i2cUnlock();
+  if (!rd) return touchStale(x, y);
   if (b[6] != 0xAB || b[0] == 0xAB || b[0] == 0x00) return touchStale(x, y);
   tpLastValid = millis();
   int n = b[5] & 0x7F;
@@ -3368,7 +3396,9 @@ void setup() {
   Serial.printf("\n[boot] EspHub %s, reset reason %d\n", FW_VERSION, (int)esp_reset_reason());
   bootGuardBegin();
   DBG("guard ok");
+  i2cMux = xSemaphoreCreateMutex();
   Wire.begin(I2C_SDA, I2C_SCL, 400000);
+  Wire.setTimeOut(50);
   pinMode(BOOT_BTN, INPUT_PULLUP);
 
   Preferences sp;
@@ -3426,7 +3456,12 @@ void setup() {
   DBG("pmu ok");
   imuInit();
   touchInit();
-  xTaskCreatePinnedToCore(touchTask, "touch", 3072, nullptr, 3, nullptr, 0);
+  {
+    String sc = "i2c:";
+    for (uint8_t a = 1; a < 127; a++)
+      if (i2cProbe(a)) sc += " " + String(a, HEX);
+    DBG(sc.c_str());
+  }
   DBG("touch ok");
   rtcBoot();
 
@@ -3487,6 +3522,7 @@ void setup() {
   if (portalActive) navPush(scrWifi, TR_NONE, CX, CY);
   lastInput = millis();
   dirty = true;
+  xTaskCreatePinnedToCore(touchTask, "touch", 3072, nullptr, 3, nullptr, 0);
   DBG("setup done");
 }
 
