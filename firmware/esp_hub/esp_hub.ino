@@ -1,11 +1,9 @@
-// EspHub OS — firmware for Waveshare ESP32-S3-Touch-AMOLED-1.75(-G)
+// EspHub OS 3 — black OLED interface for Waveshare ESP32-S3-Touch-AMOLED-1.75(-G)
 //
-// * Watch face that works without Wi-Fi (time kept by the PCF85063 RTC)
-// * Gear-style app ring, curved lists, touch gestures, animated transitions
-// * "Liquid glass" panels, procedural wallpapers
-// * Power saving: dim + screen off, always-on display, low CPU clock while off
-// * Updates itself from GitHub Releases (staged on microSD), web page with live screen
-// * Boot guard: a firmware that keeps crashing at start rolls back to the previous one
+// Design: true-black background, one accent colour, white text, nothing lit that does not carry information.
+// Rendering: the frame is redrawn in RAM, but only the changed rectangle is sent to the display
+// (most screens change a few percent of the pixels), by a second core while the first keeps drawing.
+// Wi-Fi, web page, updates and battery reading run on their own task, so they never stall the UI.
 //
 // Libraries: GFX Library for Arduino, U8g2, WiFiManager (tzapu), ArduinoJson
 // Board: ESP32S3 Dev Module, Flash 16MB, "16M Flash (3MB APP/9.9MB FATFS)", PSRAM OPI, USB CDC On Boot
@@ -29,7 +27,6 @@
 #include <ESPmDNS.h>
 #include <HTTPClient.h>
 #include <esp_ota_ops.h>
-#include <driver/spi_master.h>
 
 // ===== configuration =====
 #if __has_include("build_config.h")
@@ -41,7 +38,7 @@
 #ifndef UPDATE_BASE
 #define UPDATE_BASE ""
 #endif
-#define FW_VERSION "2.3.1"
+#define FW_VERSION "3.0.0"
 #define DBG(m) do { Serial.printf("[boot %lu] %s\n", (unsigned long)millis(), m); Serial.flush(); } while (0)
 #define TZ_STR "EET-2EEST,M3.5.0/3,M10.5.0/4"
 
@@ -72,18 +69,19 @@
 #define CX 233
 #define CY 233
 #define NPIX (W * H)
+#define STAGE_PX 8192
 
 #define RGB565(r, g, b) ((uint16_t)(((((int)(r)) & 0xF8) << 8) | ((((int)(g)) & 0xFC) << 3) | (((int)(b)) >> 3)))
-#define C_TEXT RGB565(240, 242, 248)
-#define C_DIM RGB565(140, 146, 165)
-#define C_FAINT RGB565(60, 64, 80)
-#define C_ACCENT RGB565(70, 225, 200)
-#define C_WARN RGB565(255, 95, 80)
-#define C_GOOD RGB565(90, 230, 120)
-#define C_FLOOR RGB565(12, 14, 30)
-#define C_WALL RGB565(90, 170, 255)
+#define C_TEXT 0xFFFF
+#define C_DIM RGB565(138, 138, 138)
+#define C_FAINT RGB565(48, 48, 48)
+#define C_WARN RGB565(255, 70, 60)
+#define C_GOOD RGB565(60, 230, 110)
+#define C_ACCENT (ACCENTS[cfg.accent % NACC])
+#define C_FLOOR 0x0000
+#define C_WALL RGB565(190, 190, 190)
 #define C_GOAL RGB565(0, 200, 120)
-#define C_GOAL2 RGB565(0, 120, 80)
+#define C_GOAL2 RGB565(0, 110, 70)
 
 #define F_SMALL u8g2_font_9x15_t_cyrillic
 #define F_BODY u8g2_font_10x20_t_cyrillic
@@ -94,17 +92,13 @@
 #define F_NUM2 u8g2_font_logisoso28_tn
 
 #define NAPPS 8
-#define ICON_D 84
-#define ICON_CX 42
-#define ICON_CY 40
-#define ICON_R 33
+#define NACC 6
 
 // ======================================================================
 // Types (kept above the first function: Arduino puts its prototypes there)
 // ======================================================================
 struct Cell { int8_t r, j; };
-struct Blob { float x, y, r, cr, cg, cb; };
-struct AppDef { const char *key; const char *name; uint16_t c1, c2; };
+struct AppDef { const char *key; const char *name; };
 struct Battery { bool present = false, charging = false, usb = false; int pct = -1, mv = 0; };
 struct Msg { String text, from; time_t at = 0; };
 struct Settings {
@@ -115,12 +109,13 @@ struct Settings {
   bool wifi = true;
   bool saver = false;
   bool anim = true;
-  uint8_t wallId = 0;
+  uint8_t accent = 0;
   bool tswap = false, tfx = false, tfy = false;
   bool autorot = true;
 };
-enum TransType { TR_NONE, TR_SLIDE_L, TR_SLIDE_R, TR_SLIDE_D, TR_SLIDE_U, TR_ZOOM_IN, TR_ZOOM_OUT, TR_FADE };
-struct Trans { bool active = false; uint8_t type = TR_NONE; uint32_t t0 = 0, dur = 260; int px = CX, py = CY; };
+enum TransType { TR_NONE, TR_SLIDE_L, TR_SLIDE_R, TR_SLIDE_D, TR_SLIDE_U, TR_ZOOM_IN };
+enum NavOp { NAV_NONE, NAV_PUSH, NAV_POP, NAV_HOME };
+enum CmdType { CMD_PWR, CMD_BACK, CMD_WAKE, CMD_APP, CMD_TEXT, CMD_REFRESH };
 struct Sim { bool active = false; uint32_t t0 = 0, dur = 0, hold = 0; int x0 = 0, y0 = 0, x1 = 0, y1 = 0; };
 struct Gest {
   bool down = false, moved = false, longDone = false, edge = false, ignore = false;
@@ -130,8 +125,9 @@ struct Gest {
 };
 struct TSample { bool p; int16_t x, y; uint32_t t; };
 struct TimerState { int setMin = 5; bool running = false, done = false; uint32_t endAt = 0, remain = 0; };
+struct Rect { int16_t x0, y0, x1, y1; };  // x1, y1 exclusive
+struct UiCmd { uint8_t type; char s[200]; };
 
-// small pixel helpers (static members: no prototypes needed)
 struct Px {
   static inline uint16_t mix(uint16_t fg, uint16_t bg, int a) {
     if (a >= 32) return fg;
@@ -151,13 +147,6 @@ struct Px {
   }
 };
 
-// canvas whose framebuffer can be swapped (double buffering)
-class FastCanvas : public Arduino_Canvas {
- public:
-  FastCanvas(int16_t w, int16_t h, Arduino_G *o) : Arduino_Canvas(w, h, o) {}
-  void setFB(uint16_t *p) { _framebuffer = p; }
-};
-
 class Screen {
  public:
   virtual ~Screen() {}
@@ -166,13 +155,13 @@ class Screen {
   virtual void resume() {}
   virtual void leave() {}
   virtual void draw() {}
-  virtual bool tick(uint32_t now) { return false; }
+  virtual bool tick(uint32_t now) { return false; }  // true: redraw everything
   virtual void onDown(int x, int y) {}
   virtual void onDrag(int x, int y, int dx, int dy) {}
   virtual void onUp(int x, int y, int dx, int dy, float vx, float vy, bool tap);
   virtual void onLong(int x, int y) {}
   virtual bool backByEdge() { return true; }
-  virtual bool animated() { return true; }
+  virtual bool direct() { return false; }  // draws to the panel itself (maze)
   virtual bool keepAwake() { return false; }
   virtual bool handlesBoot() { return false; }
   virtual int brightOverride() { return -1; }
@@ -184,24 +173,20 @@ class Screen {
 // ======================================================================
 Arduino_DataBus *bus = new Arduino_ESP32QSPI(LCD_CS, LCD_SCLK, LCD_D0, LCD_D1, LCD_D2, LCD_D3);
 Arduino_CO5300 *panel = new Arduino_CO5300(bus, LCD_RST, 0, W, H, 6, 0, 0, 0);
-FastCanvas *gfx = new FastCanvas(W, H, panel);
-uint16_t *bufA, *bufB, *shown;
-SemaphoreHandle_t panelMux;
-SemaphoreHandle_t i2cMux = nullptr;
-volatile float dispAng = 0;  // radians: the UI is turned by this angle on the glass so it stays upright
-TaskHandle_t flushTaskH;
-volatile bool flushBusy = false;
-uint16_t *volatile flushSrc = nullptr;
+Arduino_Canvas *gfx = new Arduino_Canvas(W, H, panel);
 
-uint16_t *fb, *bg, *wall, *wallBlur, *dimBg, *snap, *nbuf, *iconSpr;
-#define NCACHE 8
-enum CacheId { CA_FACE, CA_HUB, CA_LIST, CA_PICKER, CA_SW, CA_TIMER, CA_LEVEL, CA_MSG };
-uint16_t *caches[NCACHE];
-uint32_t cacheKey[NCACHE];
-uint32_t bufTag[2] = {0, 0}, drawTag = 0;
-bool flushBE = false;
-uint16_t *beBuf = nullptr;
-uint8_t *iconA, *wallMask;
+uint16_t *fb, *bg, *front, *stage;
+uint8_t *wallMask;
+SemaphoreHandle_t panelMux, i2cMux = nullptr;
+TaskHandle_t flushTaskH;
+QueueHandle_t uiQ;
+volatile bool flushBusy = false;
+Rect flushRect;
+float flushAng = 0;
+volatile int wantBright = 0, hwBright = -1, wantPower = 1, hwPower = 1;
+volatile float dispAng = 0;
+Rect dirtyR = {0, 0, 0, 0};
+bool dirtyAny = false;
 
 Preferences prefs;
 WebServer web(80);
@@ -210,41 +195,39 @@ Settings cfg;
 Battery bat;
 TimerState tmr;
 String devId, devName, apName;
-bool sdOk = false, dirty = true, screenOn = true, tpOk = false, rtcOk = false;
-bool wifiBroken = false, portalActive = false, otaStarted = false, sntpStarted = false, rtcSyncPending = false;
+volatile bool sdOk = false, screenOn = true, tpOk = false, rtcOk = false;
+volatile bool wifiBroken = false, portalActive = false, otaStarted = false, sntpStarted = false, rtcSyncPending = false;
+volatile bool wifiApplyReq = false, portalReq = false, portalStopReq = false, batReq = true;
 uint32_t lastInput = 0, portalStart = 0;
-int curBright = 0;
+float curBrightF = 0, fadeK = 1;
+uint8_t fadePhase = 0, pendOp = NAV_NONE, pendT = TR_NONE;
+Screen *pendS = nullptr;
+uint32_t fadeT0 = 0;
 
 Screen *stackS[8];
 uint8_t stackT[8];
-int16_t stackPX[8], stackPY[8];
 int depth = 0;
-Trans tr;
 Sim sim;
 Gest gs;
-uint32_t wallGen = 1;
 Msg msgs[10];
-int msgCount = 0;
-uint32_t frames = 0, fps = 0, flushUs = 0, drawUs = 0;
-String updMsg = "ще не перевіряли";
-bool updNow = false, updForce = false, webOtaOk = false;
+int msgCount = 0, unread = 0;
+uint32_t frames = 0, fps = 0, flushUs = 0, drawUs = 0, worstUs = 0, worstShown = 0;
+String updMsg = "ще не перевіряли", updVer;
+volatile bool updNow = false, updForce = false, webOtaOk = false;
+volatile int updState = 0, updPct = 0;  // 0 idle, 1 downloading, 2 writing, 3 done
 
+const uint16_t ACCENTS[NACC] = {RGB565(0, 229, 255), RGB565(255, 128, 32), RGB565(160, 255, 64),
+                                RGB565(255, 72, 150), RGB565(170, 120, 255), RGB565(255, 255, 255)};
+const char *ACC_NAMES[NACC] = {"бірюзовий", "помаранчевий", "лайм", "рожевий", "фіолетовий", "білий"};
 const AppDef APPS[NAPPS] = {
-  {"settings", "Налаштування", RGB565(150, 160, 185), RGB565(55, 62, 82)},
-  {"maze", "Лабіринт", RGB565(80, 160, 255), RGB565(30, 70, 200)},
-  {"level", "Рівень", RGB565(90, 225, 150), RGB565(20, 140, 80)},
-  {"stopwatch", "Секундомір", RGB565(255, 175, 70), RGB565(215, 85, 30)},
-  {"timer", "Таймер", RGB565(195, 120, 255), RGB565(110, 50, 210)},
-  {"light", "Ліхтарик", RGB565(255, 222, 90), RGB565(225, 150, 20)},
-  {"messages", "Повідомлення", RGB565(70, 225, 225), RGB565(20, 135, 170)},
-  {"about", "Про пристрій", RGB565(255, 120, 160), RGB565(195, 45, 100)},
+  {"settings", "Налаштування"}, {"maze", "Лабіринт"}, {"level", "Рівень"}, {"stopwatch", "Секундомір"},
+  {"timer", "Таймер"}, {"light", "Ліхтарик"}, {"messages", "Повідомлення"}, {"about", "Про пристрій"},
 };
-const char *WALL_NAMES[4] = {"Аврора", "Захід", "Океан", "Чорний"};
 const char *DAYS[7] = {"Нд", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"};
 const char *MONTHS[12] = {"січ", "лют", "бер", "кві", "тра", "чер", "лип", "сер", "вер", "жов", "лис", "гру"};
 
 Screen *appScr[NAPPS];
-Screen *scrFace, *scrHub, *scrQuick, *scrMsgView, *scrPicker, *scrWifi, *scrAbout;
+Screen *scrFace, *scrApps, *scrQuick, *scrMsgView, *scrPicker, *scrWifi, *scrAbout;
 
 // ======================================================================
 // Boot guard: 4 quick restarts in a row -> boot the previous firmware
@@ -389,14 +372,12 @@ void setClock(time_t t) {
   struct timeval tv = {t, 0};
   settimeofday(&tv, nullptr);
   rtcWrite(t);
-  dirty = true;
 }
 bool getNow(struct tm &t) {
   time_t n = time(nullptr);
   localtime_r(&n, &t);
   return n > 1700000000;
 }
-
 // ======================================================================
 // Touch (CST9217)
 // ======================================================================
@@ -518,7 +499,6 @@ void simStart(int x0, int y0, int x1, int y1, uint32_t dur, uint32_t hold) {
   sim.t0 = 0;
   sim.active = true;
 }
-
 // ======================================================================
 // Drawing primitives (anti-aliased, straight into the framebuffer)
 // ======================================================================
@@ -641,300 +621,6 @@ void rrectCore(float cx, float cy, float hw, float hh, float r, float th, uint16
 }
 void rrectAA(float cx, float cy, float hw, float hh, float r, uint16_t c, int alpha) { rrectCore(cx, cy, hw, hh, r, 0, c, alpha); }
 void rrectStrokeAA(float cx, float cy, float hw, float hh, float r, float th, uint16_t c, int alpha) { rrectCore(cx, cy, hw, hh, r, th, c, alpha); }
-
-// "Liquid glass": frosted, refracting panel over the wallpaper with a lit rim and a soft shadow
-void glass(float cx, float cy, float hw, float hh, float r, uint16_t tint, int tintA) {
-  const float BAND = 14, REFR = 20, SH = 9;
-  int x0 = Px::imax(0, (int)floorf(cx - hw - SH)), x1 = Px::imin(W - 1, (int)ceilf(cx + hw + SH));
-  int y0 = Px::imax(0, (int)floorf(cy - hh - SH)), y1 = Px::imin(H - 1, (int)ceilf(cy + hh + SH));
-  for (int y = y0; y <= y1; y++) {
-    float py = y + 0.5f - cy;
-    uint16_t *row = fb + y * W;
-    for (int x = x0; x <= x1; x++) {
-      float px = x + 0.5f - cx;
-      float qx = fabsf(px) - (hw - r), qy = fabsf(py) - (hh - r), d, nx, ny;
-      if (qx > 0 && qy > 0) {
-        float L = sqrtf(qx * qx + qy * qy);
-        d = L - r;
-        nx = qx / L;
-        ny = qy / L;
-      } else if (qx > qy) {
-        d = qx - r; nx = 1; ny = 0;
-      } else {
-        d = qy - r; nx = 0; ny = 1;
-      }
-      if (d >= 0.5f) {
-        if (d < SH) {
-          float s = 1 - d / SH;
-          row[x] = Px::mix(0, row[x], (int)(s * s * 9));
-        }
-        continue;
-      }
-      if (px < 0) nx = -nx;
-      if (py < 0) ny = -ny;
-      float depth = -d;
-      float k = depth < BAND ? 1 - depth / BAND : 0;
-      k *= k;
-      int sx = Px::imin(W - 1, Px::imax(0, x + (int)(nx * k * REFR)));
-      int sy = Px::imin(H - 1, Px::imax(0, y + (int)(ny * k * REFR)));
-      uint16_t c = wallBlur[sy * W + sx];
-      if (tintA) c = Px::mix(tint, c, tintA);
-      c = Px::mix(0xFFFF, c, 3);
-      float dot = -(nx * 0.55f + ny * 0.83f);
-      float e = depth < 5 ? 1 - depth / 5 : 0;
-      float hl = e * e * (dot > 0 ? 0.25f + 0.75f * dot : -0.3f * dot) * 0.8f;
-      if (depth < 1.5f) hl += (1 - depth / 1.5f) * (0.3f + 0.5f * fabsf(dot));
-      if (hl > 0.01f) c = Px::mix(0xFFFF, c, (int)(fminf(hl, 1) * 28));
-      if (d > -0.5f) c = Px::mix(c, row[x], (int)((0.5f - d) * 32));
-      row[x] = c;
-    }
-  }
-}
-
-// ======================================================================
-// Wallpapers, icons
-// ======================================================================
-uint16_t packRGB(float r, float g, float b, float dth) {
-  int R = (int)(r * 255 + dth * 8), G = (int)(g * 255 + dth * 4), B = (int)(b * 255 + dth * 8);
-  R = Px::imin(255, Px::imax(0, R));
-  G = Px::imin(255, Px::imax(0, G));
-  B = Px::imin(255, Px::imax(0, B));
-  return RGB565(R, G, B);
-}
-
-void makeWallpaper(int id) {
-  static const Blob P[3][4] = {
-    {{110, 130, 200, 0.00f, 0.45f, 0.42f}, {370, 340, 220, 0.38f, 0.12f, 0.62f}, {390, 100, 150, 0.06f, 0.22f, 0.65f}, {80, 380, 140, 0.50f, 0.08f, 0.32f}},
-    {{120, 120, 210, 0.70f, 0.28f, 0.05f}, {360, 350, 230, 0.55f, 0.05f, 0.35f}, {380, 110, 150, 0.70f, 0.45f, 0.10f}, {100, 380, 150, 0.25f, 0.05f, 0.45f}},
-    {{130, 140, 220, 0.00f, 0.35f, 0.60f}, {360, 330, 230, 0.00f, 0.50f, 0.45f}, {380, 90, 150, 0.10f, 0.20f, 0.70f}, {90, 380, 150, 0.00f, 0.40f, 0.30f}},
-  };
-  static const float BASE[3][3] = {{0.015f, 0.02f, 0.05f}, {0.03f, 0.01f, 0.03f}, {0.0f, 0.02f, 0.04f}};
-  static const uint8_t bay[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
-  wallGen++;
-  if (id < 0 || id > 2) {
-    for (int i = 0; i < NPIX; i++) {
-      wall[i] = 0;
-      wallBlur[i] = RGB565(22, 24, 30);
-      dimBg[i] = 0;
-    }
-    return;
-  }
-  const Blob *B = P[id];
-  float inv[4], invB[4];
-  for (int k = 0; k < 4; k++) {
-    inv[k] = 1.0f / (B[k].r * B[k].r);
-    invB[k] = 1.0f / (B[k].r * B[k].r * 1.7f);
-  }
-  for (int y = 0; y < H; y++) {
-    for (int x = 0; x < W; x++) {
-      float r = BASE[id][0], g = BASE[id][1], b = BASE[id][2];
-      float rb = r, gb = g, bb = b;
-      for (int k = 0; k < 4; k++) {
-        float dx = x - B[k].x, dy = y - B[k].y, d2 = dx * dx + dy * dy;
-        float q = 1.0f / (1.0f + d2 * inv[k]);
-        q *= q;
-        r += B[k].cr * q; g += B[k].cg * q; b += B[k].cb * q;
-        float qb = 1.0f / (1.0f + d2 * invB[k]);
-        qb *= qb;
-        rb += B[k].cr * qb; gb += B[k].cg * qb; bb += B[k].cb * qb;
-      }
-      float dth = bay[(y & 3) * 4 + (x & 3)] / 16.0f - 0.47f;
-      int i = y * W + x;
-      wall[i] = packRGB(r, g, b, dth);
-      wallBlur[i] = packRGB(rb * 1.15f + 0.03f, gb * 1.15f + 0.03f, bb * 1.15f + 0.04f, dth);
-      dimBg[i] = packRGB(rb * 0.38f, gb * 0.38f, bb * 0.38f, dth);
-    }
-  }
-  // fine stars only on the sharp wallpaper (the glass blurs them away)
-  uint32_t s = 12345 + id * 777;
-  for (int n = 0; n < 380; n++) {
-    s = s * 1664525 + 1013904223;
-    int x = (s >> 8) % W;
-    s = s * 1664525 + 1013904223;
-    int y = (s >> 8) % H;
-    s = s * 1664525 + 1013904223;
-    int a = 6 + (s >> 24) % 20;
-    wall[y * W + x] = Px::mix(0xFFFF, wall[y * W + x], a);
-  }
-}
-
-void paintWall() { memcpy(fb, wall, NPIX * 2); }
-void paintDim() { memcpy(fb, dimBg, NPIX * 2); }
-uint32_t keyMix(uint32_t key) { return (key * 2654435761UL) ^ (wallGen * 40503UL) ^ 0x9E3779B9UL; }
-uint32_t strHash(const char *s) {
-  uint32_t h = 2166136261UL;
-  while (*s) h = (h ^ (uint8_t)*s++) * 16777619UL;
-  return h;
-}
-bool useCache(int id, uint32_t key) {
-  if (!caches[id] || cacheKey[id] != keyMix(key)) return false;
-  memcpy(fb, caches[id], NPIX * 2);
-  return true;
-}
-void storeCache(int id, uint32_t key) {
-  if (!caches[id]) caches[id] = (uint16_t *)ps_malloc(NPIX * 2);
-  if (!caches[id]) return;
-  memcpy(caches[id], fb, NPIX * 2);
-  cacheKey[id] = keyMix(key);
-}
-bool cacheValid(int id, uint32_t key) { return caches[id] && cacheKey[id] == keyMix(key); }
-int bufIdx(uint16_t *b) { return b == bufA ? 0 : 1; }
-// copy back only a ring (annulus) of a cached background
-void restoreAnnulus(const uint16_t *src, float r0, float r1) {
-  float r02 = r0 * r0, r12 = r1 * r1;
-  int y0 = Px::imax(0, (int)(CY - r1 - 1)), y1 = Px::imin(H - 1, (int)(CY + r1 + 1));
-  for (int y = y0; y <= y1; y++) {
-    float dy = y + 0.5f - CY, dy2 = dy * dy;
-    if (dy2 >= r12) continue;
-    int xo = (int)sqrtf(r12 - dy2) + 2;
-    int a = Px::imax(0, CX - xo), b = Px::imin(W, CX + xo);
-    uint16_t *d = fb + y * W;
-    const uint16_t *sr = src + y * W;
-    if (dy2 < r02) {
-      int xi = (int)sqrtf(r02 - dy2) - 1;
-      int ia = CX - xi, ib = CX + xi;
-      if (ia > a) memcpy(d + a, sr + a, (ia - a) * 2);
-      if (b > ib) memcpy(d + ib, sr + ib, (b - ib) * 2);
-    } else {
-      memcpy(d + a, sr + a, (b - a) * 2);
-    }
-  }
-}
-
-void iconDisc(float cx, float cy, float r, uint16_t c1, uint16_t c2) {
-  int x0 = Px::imax(0, (int)floorf(cx - r - 1)), x1 = Px::imin(W - 1, (int)ceilf(cx + r + 1));
-  int y0 = Px::imax(0, (int)floorf(cy - r - 1)), y1 = Px::imin(H - 1, (int)ceilf(cy + r + 1));
-  float ro2 = (r + 0.75f) * (r + 0.75f);
-  for (int y = y0; y <= y1; y++) {
-    float dy = y + 0.5f - cy;
-    uint16_t base = Px::mix(c2, c1, (int)(Px::clampf((dy + r) / (2 * r), 0, 1) * 32));
-    uint16_t *row = fb + y * W;
-    for (int x = x0; x <= x1; x++) {
-      float dx = x + 0.5f - cx, d2 = dx * dx + dy * dy;
-      if (d2 >= ro2) continue;
-      float dist = sqrtf(d2);
-      uint16_t c = base;
-      float ex = dx / (r * 0.78f), ey = (dy + r * 0.48f) / (r * 0.42f), e = ex * ex + ey * ey;
-      if (e < 1) c = Px::mix(0xFFFF, c, (int)((1 - e) * 8));
-      float rim = r - dist;
-      if (rim < 2.2f) c = Px::mix(0xFFFF, c, (int)((1 - Px::clampf(rim, 0, 2.2f) / 2.2f) * (dy < 0 ? 14 : 6)));
-      row[x] = Px::mix(c, row[x], (int)(Px::clampf(r + 0.5f - dist, 0, 1) * 32));
-    }
-  }
-}
-
-void drawWifiIcon(float cx, float cy, uint16_t col) {
-  fillCircleAA(cx, cy, 2.2f, col, 32);
-  arcAA(cx, cy, 6.5f, 2.2f, 315, 405, col, 32);
-  arcAA(cx, cy, 11.5f, 2.2f, 315, 405, col, 32);
-  arcAA(cx, cy, 16.5f, 2.2f, 315, 405, col, 32);
-}
-
-void drawGlyph(int id, float cx, float cy, float s, uint16_t col) {
-  switch (id) {
-    case 0:  // gear
-      for (int k = 0; k < 8; k++) {
-        float a = k * 45 * DEG_TO_RAD;
-        lineAA(cx + sinf(a) * 12 * s, cy - cosf(a) * 12 * s, cx + sinf(a) * 19 * s, cy - cosf(a) * 19 * s, 7 * s, col, 32);
-      }
-      ringAA(cx, cy, 11 * s, 7 * s, col, 32);
-      break;
-    case 1:  // maze
-      arcAA(cx, cy, 19 * s, 3.4f * s, 30, 330, col, 32);
-      arcAA(cx, cy, 11.5f * s, 3.4f * s, 210, 480, col, 32);
-      lineAA(cx, cy - 11.5f * s, cx, cy - 19 * s, 3.4f * s, col, 32);
-      fillCircleAA(cx, cy, 4 * s, RGB565(255, 215, 90), 32);
-      break;
-    case 2:  // level
-      ringAA(cx, cy, 18 * s, 3 * s, col, 32);
-      lineAA(cx - 12 * s, cy, cx + 12 * s, cy, 2.5f * s, col, 18);
-      lineAA(cx, cy - 12 * s, cx, cy + 12 * s, 2.5f * s, col, 18);
-      fillCircleAA(cx + 5 * s, cy - 3 * s, 6.5f * s, col, 32);
-      break;
-    case 3:  // stopwatch
-      ringAA(cx, cy + 3 * s, 15 * s, 3.4f * s, col, 32);
-      lineAA(cx, cy - 13 * s, cx, cy - 19 * s, 3.6f * s, col, 32);
-      lineAA(cx - 5 * s, cy - 20 * s, cx + 5 * s, cy - 20 * s, 3.6f * s, col, 32);
-      lineAA(cx, cy + 3 * s, cx + 6 * s, cy - 5 * s, 3 * s, col, 32);
-      break;
-    case 4:  // hourglass
-      lineAA(cx - 11 * s, cy - 18 * s, cx + 11 * s, cy - 18 * s, 3.4f * s, col, 32);
-      lineAA(cx - 11 * s, cy + 18 * s, cx + 11 * s, cy + 18 * s, 3.4f * s, col, 32);
-      lineAA(cx - 9 * s, cy - 17 * s, cx + 9 * s, cy + 17 * s, 3 * s, col, 32);
-      lineAA(cx + 9 * s, cy - 17 * s, cx - 9 * s, cy + 17 * s, 3 * s, col, 32);
-      fillCircleAA(cx, cy + 12 * s, 4.5f * s, col, 32);
-      break;
-    case 5:  // bulb
-      fillCircleAA(cx, cy - 5 * s, 11 * s, col, 32);
-      rrectAA(cx, cy + 8 * s, 5 * s, 4 * s, 1.5f * s, col, 32);
-      lineAA(cx - 4 * s, cy + 15 * s, cx + 4 * s, cy + 15 * s, 3 * s, col, 32);
-      break;
-    case 6:  // speech bubble
-      rrectAA(cx, cy - 3 * s, 17 * s, 12 * s, 7 * s, col, 32);
-      lineAA(cx - 6 * s, cy + 6 * s, cx - 12 * s, cy + 16 * s, 5 * s, col, 32);
-      for (int k = -1; k <= 1; k++) fillCircleAA(cx + k * 7 * s, cy - 3 * s, 2.3f * s, APPS[6].c2, 32);
-      break;
-    case 7:  // info
-      fillCircleAA(cx, cy - 13 * s, 3.8f * s, col, 32);
-      lineAA(cx, cy - 3 * s, cx, cy + 15 * s, 6 * s, col, 32);
-      break;
-  }
-}
-
-void drawIcon(int id, float cx, float cy, float r) {
-  iconDisc(cx, cy, r, APPS[id].c1, APPS[id].c2);
-  drawGlyph(id, cx, cy, r / 34.0f, 0xFFFF);
-}
-
-void buildIcons() {
-  // icon disc + soft drop shadow baked into one sprite: out = mix(sprite, background, alpha)
-  static float ai[ICON_D * ICON_D];
-  for (int y = 0; y < ICON_D; y++)
-    for (int x = 0; x < ICON_D; x++) {
-      float a = Px::clampf(ICON_R + 0.5f - hypotf(x + 0.5f - ICON_CX, y + 0.5f - ICON_CY), 0, 1);
-      float sd = Px::clampf((ICON_R + 4 - hypotf(x + 0.5f - ICON_CX, y + 0.5f - (ICON_CY + 4))) / 7.0f, 0, 1);
-      float as = sd * sd * 0.32f;
-      float A = a + as * (1 - a);
-      ai[y * ICON_D + x] = A > 0 ? a / A : 0;
-      iconA[y * ICON_D + x] = (uint8_t)(A * 32 + 0.5f);
-    }
-  for (int id = 0; id < NAPPS; id++) {
-    for (int y = 0; y < ICON_D; y++) memset(fb + y * W, 0, ICON_D * 2);
-    iconDisc(ICON_CX, ICON_CY, ICON_R + 1, APPS[id].c1, APPS[id].c2);
-    drawGlyph(id, ICON_CX, ICON_CY, ICON_R / 34.0f, 0xFFFF);
-    for (int y = 0; y < ICON_D; y++)
-      for (int x = 0; x < ICON_D; x++)
-        iconSpr[(id * ICON_D + y) * ICON_D + x] = Px::mix(fb[y * W + x], 0, (int)(ai[y * ICON_D + x] * 32 + 0.5f));
-  }
-}
-
-void blitIcon(int id, int cx, int cy) {
-  int x0 = cx - ICON_CX, y0 = cy - ICON_CY;
-  const uint16_t *sp = iconSpr + id * ICON_D * ICON_D;
-  for (int sy = 0; sy < ICON_D; sy++) {
-    int y = y0 + sy;
-    if (y < 0 || y >= H) continue;
-    uint16_t *row = fb + y * W;
-    for (int sx = 0; sx < ICON_D; sx++) {
-      int x = x0 + sx;
-      if (x < 0 || x >= W) continue;
-      int a = iconA[sy * ICON_D + sx];
-      if (a >= 32) row[x] = sp[sy * ICON_D + sx];
-      else if (a) row[x] = Px::mix(sp[sy * ICON_D + sx], row[x], a);
-    }
-  }
-}
-
-void drawBattery(int x, int y) {
-  uint16_t col = bat.charging ? C_GOOD : (bat.pct >= 0 && bat.pct < 15 ? C_WARN : C_TEXT);
-  rrectStrokeAA(x + 14, y, 14, 7.5f, 3, 1.6f, col, 32);
-  rrectAA(x + 30, y, 1.5f, 3, 1, col, 32);
-  if (bat.pct > 0) {
-    float w = 11.0f * bat.pct / 100;
-    rrectAA(x + 3 + w, y, w, 4.5f, 1.5f, col, 32);
-  }
-}
-
 int utf8Len(const String &s) {
   int n = 0;
   for (size_t i = 0; i < s.length(); i++)
@@ -967,284 +653,167 @@ int wrapText(const String &text, String *lines, int maxLines, int maxChars) {
   return n;
 }
 
-// ---------- own CO5300 QSPI driver: big DMA chunks, prepared while the previous one is sent ----------
-#define LCD_CHUNK_PX 8192
-spi_device_handle_t lcdDev = nullptr;
-bool ownDrv = false;
-uint16_t *dmaBuf[2] = {nullptr, nullptr};
-spi_transaction_ext_t lcdTr[2];
+void fillRectC(int x0, int y0, int x1, int y1, uint16_t c) {
+  x0 = Px::imax(0, x0); y0 = Px::imax(0, y0); x1 = Px::imin(W, x1); y1 = Px::imin(H, y1);
+  for (int y = y0; y < y1; y++) {
+    uint16_t *r = fb + y * W;
+    if (c == 0) memset(r + x0, 0, (x1 - x0) * 2);
+    else
+      for (int x = x0; x < x1; x++) r[x] = c;
+  }
+}
+void clearFb() { memset(fb, 0, NPIX * 2); }
 
-void lcdTx(uint8_t cmd, const uint8_t *d, int n) {
-  spi_transaction_t t;
-  memset(&t, 0, sizeof(t));
-  t.cmd = 0x02;
-  t.addr = ((uint32_t)cmd) << 8;
-  t.length = n * 8;
-  if (n > 0 && n <= 4) {
-    t.flags = SPI_TRANS_USE_TXDATA;
-    memcpy(t.tx_data, d, n);
-  } else if (n > 4) {
-    t.tx_buffer = d;
+// ======================================================================
+// Frame pipeline: draw the whole frame in RAM, send only the changed rectangle
+// ======================================================================
+void inval(int x0, int y0, int x1, int y1) {
+  x0 = Px::imax(0, x0); y0 = Px::imax(0, y0); x1 = Px::imin(W, x1); y1 = Px::imin(H, y1);
+  if (x1 <= x0 || y1 <= y0) return;
+  if (!dirtyAny) {
+    dirtyR = {(int16_t)x0, (int16_t)y0, (int16_t)x1, (int16_t)y1};
+    dirtyAny = true;
+    return;
   }
-  spi_device_polling_transmit(lcdDev, &t);
+  dirtyR.x0 = Px::imin(dirtyR.x0, x0);
+  dirtyR.y0 = Px::imin(dirtyR.y0, y0);
+  dirtyR.x1 = Px::imax(dirtyR.x1, x1);
+  dirtyR.y1 = Px::imax(dirtyR.y1, y1);
 }
-void lcdWin(int x, int y, int w, int h) {
-  int x0 = x + 6, x1 = x + w - 1 + 6, y1 = y + h - 1;
-  uint8_t c[4] = {(uint8_t)(x0 >> 8), (uint8_t)x0, (uint8_t)(x1 >> 8), (uint8_t)x1};
-  lcdTx(0x2A, c, 4);
-  uint8_t r[4] = {(uint8_t)(y >> 8), (uint8_t)y, (uint8_t)(y1 >> 8), (uint8_t)y1};
-  lcdTx(0x2B, r, 4);
-}
-void lcdBlit(int x, int y, const uint16_t *src, int w, int h) {
-  lcdWin(x, y, w, h);
-  spi_device_acquire_bus(lcdDev, portMAX_DELAY);
-  size_t total = (size_t)w * h, done = 0;
-  int bi = 0, inflight = 0;
-  while (done < total) {
-    size_t n = total - done;
-    if (n > LCD_CHUNK_PX) n = LCD_CHUNK_PX;
-    if (inflight == 2) {
-      spi_transaction_t *r;
-      spi_device_get_trans_result(lcdDev, &r, portMAX_DELAY);
-      inflight--;
-    }
-    const uint32_t *s32 = (const uint32_t *)(src + done);
-    uint32_t *d32 = (uint32_t *)dmaBuf[bi];
-    size_t n2 = n / 2;
-    for (size_t i = 0; i < n2; i++) {
-      uint32_t v = s32[i];
-      d32[i] = ((v & 0x00FF00FFUL) << 8) | ((v >> 8) & 0x00FF00FFUL);
-    }
-    if (n & 1) {
-      uint16_t v = src[done + n - 1];
-      dmaBuf[bi][n - 1] = (v << 8) | (v >> 8);
-    }
-    bool last = done + n >= total;
-    spi_transaction_ext_t &t = lcdTr[bi];
-    memset(&t, 0, sizeof(t));
-    t.base.tx_buffer = dmaBuf[bi];
-    t.base.length = n * 16;
-    t.base.flags = SPI_TRANS_MODE_QIO | (last ? 0 : SPI_TRANS_CS_KEEP_ACTIVE);
-    if (done == 0) {
-      t.base.cmd = 0x32;
-      t.base.addr = 0x002C00;
-    } else {
-      t.base.flags |= SPI_TRANS_VARIABLE_CMD | SPI_TRANS_VARIABLE_ADDR | SPI_TRANS_VARIABLE_DUMMY;
-      t.command_bits = 0;
-      t.address_bits = 0;
-      t.dummy_bits = 0;
-    }
-    spi_device_queue_trans(lcdDev, &t.base, portMAX_DELAY);
-    inflight++;
-    done += n;
-    bi ^= 1;
+void invalAll() { inval(0, 0, W, H); }
+void invalCircle(float x, float y, float r) { inval((int)(x - r - 2), (int)(y - r - 2), (int)(x + r + 3), (int)(y + r + 3)); }
+
+void panelLock() { xSemaphoreTake(panelMux, portMAX_DELAY); }
+void panelUnlock() { xSemaphoreGive(panelMux); }
+// brightness and display power are applied by the flush task, between transfers (no bus contention)
+void applyPanelReqs() {
+  int p = wantPower, b = wantBright;
+  if (p != hwPower) {
+    if (p) panel->displayOn();
+    else panel->displayOff();
+    hwPower = p;
   }
-  while (inflight-- > 0) {
-    spi_transaction_t *r;
-    spi_device_get_trans_result(lcdDev, &r, portMAX_DELAY);
-  }
-  spi_device_release_bus(lcdDev);
-}
-// library path: turn the frame into a PSRAM buffer, then send it as usual
-uint16_t *rotBuf = nullptr;
-void rotateInto(const uint16_t *src, uint16_t *dst, float ang) {
-  float c = cosf(ang), sn = sinf(ang);
-  int32_t stx = (int32_t)(c * 65536.0f), sty = (int32_t)(-sn * 65536.0f);
-  for (int py = 0; py < H; py++) {
-    uint16_t *o = dst + py * W;
-    float dy = py + 0.5f - CY, hw2 = 233.0f * 233.0f - dy * dy;
-    int xa = 0, xb = 0;
-    if (hw2 > 0) {
-      float hw = sqrtf(hw2);
-      xa = Px::imax(0, (int)(CX - hw));
-      xb = Px::imin(W, (int)(CX + hw) + 1);
-    }
-    if (xa > 0) memset(o, 0, xa * 2);
-    if (xb < W) memset(o + xb, 0, (W - xb) * 2);
-    float dx0 = xa + 0.5f - CX;
-    int32_t qx = (int32_t)((CX + c * dx0 + sn * dy) * 65536.0f), qy = (int32_t)((CY - sn * dx0 + c * dy) * 65536.0f);
-    for (int px = xa; px < xb; px++) {
-      int ix = qx >> 16, iy = qy >> 16;
-      o[px] = ((unsigned)ix < (unsigned)W && (unsigned)iy < (unsigned)H) ? src[iy * W + ix] : 0;
-      qx += stx;
-      qy += sty;
-    }
+  if (b != hwBright) {
+    panel->setBrightness((uint8_t)b);
+    hwBright = b;
   }
 }
-// whole frame turned by `ang` around the centre (nearest pixel), only inside the round glass
-void lcdBlitRot(const uint16_t *src, float ang) {
-  const int ROWS = 16;
-  float c = cosf(ang), sn = sinf(ang);
-  int32_t stx = (int32_t)(c * 65536.0f), sty = (int32_t)(-sn * 65536.0f);
-  lcdWin(0, 0, W, H);
-  spi_device_acquire_bus(lcdDev, portMAX_DELAY);
-  int bi = 0, inflight = 0;
-  for (int y0 = 0; y0 < H; y0 += ROWS) {
-    int n = Px::imin(ROWS, H - y0);
-    if (inflight == 2) {
-      spi_transaction_t *r;
-      spi_device_get_trans_result(lcdDev, &r, portMAX_DELAY);
-      inflight--;
+
+// send a rectangle of `front` to the glass, turned by `a` radians around the centre
+void sendRect(Rect r, float a) {
+  if (fabsf(a) < 0.002f) {
+    int x0 = r.x0 & ~1, x1 = Px::imin(W, (r.x1 + 1) & ~1), y0 = r.y0 & ~1, y1 = Px::imin(H, (r.y1 + 1) & ~1);
+    int w = x1 - x0;
+    if (w <= 0 || y1 <= y0) return;
+    int rows = Px::imax(1, STAGE_PX / w);
+    for (int y = y0; y < y1; y += rows) {
+      int n = Px::imin(rows, y1 - y);
+      for (int i = 0; i < n; i++) memcpy(stage + i * w, front + (y + i) * W + x0, w * 2);
+      panel->draw16bitRGBBitmap(x0, y, stage, w, n);
     }
-    uint16_t *out = dmaBuf[bi];
-    for (int r = 0; r < n; r++) {
-      int py = y0 + r;
-      uint16_t *o = out + r * W;
+    return;
+  }
+  float c = cosf(a), s = sinf(a);
+  float xs[4] = {(float)r.x0, (float)r.x1, (float)r.x0, (float)r.x1}, ys[4] = {(float)r.y0, (float)r.y0, (float)r.y1, (float)r.y1};
+  float mnx = 1e9f, mny = 1e9f, mxx = -1e9f, mxy = -1e9f;
+  for (int k = 0; k < 4; k++) {
+    float dx = xs[k] - CX, dy = ys[k] - CY;
+    float px = CX + c * dx - s * dy, py = CY + s * dx + c * dy;
+    mnx = fminf(mnx, px); mxx = fmaxf(mxx, px);
+    mny = fminf(mny, py); mxy = fmaxf(mxy, py);
+  }
+  int x0 = Px::imax(0, (int)floorf(mnx) - 2) & ~1, x1 = Px::imin(W, ((int)ceilf(mxx) + 3) & ~1);
+  int y0 = Px::imax(0, (int)floorf(mny) - 2) & ~1, y1 = Px::imin(H, ((int)ceilf(mxy) + 3) & ~1);
+  int w = x1 - x0;
+  if (w <= 0 || y1 <= y0) return;
+  int rows = Px::imax(1, STAGE_PX / w);
+  int32_t stx = (int32_t)(c * 65536.0f), sty = (int32_t)(-s * 65536.0f);
+  for (int y = y0; y < y1; y += rows) {
+    int n = Px::imin(rows, y1 - y);
+    for (int i = 0; i < n; i++) {
+      int py = y + i;
+      uint16_t *o = stage + i * w;
       float dy = py + 0.5f - CY, hw2 = 233.0f * 233.0f - dy * dy;
-      int xa = 0, xb = 0;
+      int xa = x1, xb = x1;
       if (hw2 > 0) {
         float hw = sqrtf(hw2);
-        xa = Px::imax(0, (int)(CX - hw));
-        xb = Px::imin(W, (int)(CX + hw) + 1);
+        xa = Px::imax(x0, (int)(CX - hw));
+        xb = Px::imin(x1, (int)(CX + hw) + 1);
+        if (xb < xa) xb = xa;
+      } else {
+        xa = xb = x0;
       }
-      if (xa > 0) memset(o, 0, xa * 2);
-      if (xb < W) memset(o + xb, 0, (W - xb) * 2);
+      if (xa > x0) memset(o, 0, (xa - x0) * 2);
+      if (xb < x1) memset(o + (xb - x0), 0, (x1 - xb) * 2);
       float dx0 = xa + 0.5f - CX;
-      int32_t qx = (int32_t)((CX + c * dx0 + sn * dy) * 65536.0f), qy = (int32_t)((CY - sn * dx0 + c * dy) * 65536.0f);
+      int32_t qx = (int32_t)((CX + c * dx0 + s * dy) * 65536.0f), qy = (int32_t)((CY - s * dx0 + c * dy) * 65536.0f);
       for (int px = xa; px < xb; px++) {
         int ix = qx >> 16, iy = qy >> 16;
-        uint16_t v = ((unsigned)ix < (unsigned)W && (unsigned)iy < (unsigned)H) ? src[iy * W + ix] : 0;
-        o[px] = (uint16_t)((v << 8) | (v >> 8));
+        o[px - x0] = ((unsigned)ix < (unsigned)W && (unsigned)iy < (unsigned)H) ? front[iy * W + ix] : 0;
         qx += stx;
         qy += sty;
       }
     }
-    bool last = y0 + n >= H;
-    spi_transaction_ext_t &t = lcdTr[bi];
-    memset(&t, 0, sizeof(t));
-    t.base.tx_buffer = out;
-    t.base.length = n * W * 16;
-    t.base.flags = SPI_TRANS_MODE_QIO | (last ? 0 : SPI_TRANS_CS_KEEP_ACTIVE);
-    if (y0 == 0) {
-      t.base.cmd = 0x32;
-      t.base.addr = 0x002C00;
-    } else {
-      t.base.flags |= SPI_TRANS_VARIABLE_CMD | SPI_TRANS_VARIABLE_ADDR | SPI_TRANS_VARIABLE_DUMMY;
-    }
-    spi_device_queue_trans(lcdDev, &t.base, portMAX_DELAY);
-    inflight++;
-    bi ^= 1;
+    panel->draw16bitRGBBitmap(x0, y, stage, w, n);
   }
-  while (inflight-- > 0) {
-    spi_transaction_t *r;
-    spi_device_get_trans_result(lcdDev, &r, portMAX_DELAY);
-  }
-  spi_device_release_bus(lcdDev);
-}
-bool lcdInitOwn(uint32_t hz) {
-  dmaBuf[0] = (uint16_t *)heap_caps_malloc(LCD_CHUNK_PX * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-  dmaBuf[1] = (uint16_t *)heap_caps_malloc(LCD_CHUNK_PX * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-  if (!dmaBuf[0] || !dmaBuf[1]) return false;
-  spi_device_interface_config_t dc;
-  memset(&dc, 0, sizeof(dc));
-  dc.command_bits = 8;
-  dc.address_bits = 24;
-  dc.mode = 0;
-  dc.clock_speed_hz = hz;
-  dc.spics_io_num = LCD_CS;
-  dc.queue_size = 3;
-  dc.flags = SPI_DEVICE_HALFDUPLEX;
-  return spi_bus_add_device(SPI2_HOST, &dc, &lcdDev) == ESP_OK;
 }
 
-void panelLock() { xSemaphoreTake(panelMux, portMAX_DELAY); }
-void panelUnlock() { xSemaphoreGive(panelMux); }
-void setBright(int b) {
-  panelLock();
-  if (ownDrv) {
-    uint8_t v = (uint8_t)b;
-    lcdTx(0x51, &v, 1);
-  } else {
-    panel->setBrightness(b);
-  }
-  panelUnlock();
-}
-void panelPower(bool on) {
-  panelLock();
-  if (ownDrv) lcdTx(on ? 0x29 : 0x28, nullptr, 0);
-  else if (on) panel->displayOn();
-  else panel->displayOff();
-  panelUnlock();
-}
-void panelBlit(int x, int y, uint16_t *p, int w, int h) {
-  panelLock();
-  if (ownDrv) lcdBlit(x, y, p, w, h);
-  else panel->draw16bitRGBBitmap(x, y, p, w, h);
-  panelUnlock();
-}
-// second core sends finished frames to the display while the first one draws the next
 void flushTask(void *arg) {
   for (;;) {
-    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    uint32_t t = micros();
-    blitFrame(flushSrc);
-    flushUs = micros() - t;
-    flushBusy = false;
+    uint32_t n = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(6));
+    panelLock();
+    applyPanelReqs();
+    if (n && flushBusy) {
+      uint32_t t = micros();
+      sendRect(flushRect, flushAng);
+      flushUs = micros() - t;
+    }
+    panelUnlock();
+    if (n) flushBusy = false;
   }
 }
 void waitFlush() {
   while (flushBusy) vTaskDelay(1);
 }
-// synchronous: show the current buffer now (keeps drawing into the same buffer)
-void blitFrame(uint16_t *src) {
-  if (ownDrv) {
-    float a = dispAng;
-    if (fabsf(a) > 0.002f) {
-      panelLock();
-      lcdBlitRot(src, a);
-      panelUnlock();
-    } else {
-      panelBlit(0, 0, src, W, H);
-    }
-  } else if (rotBuf && fabsf(dispAng) > 0.002f) {
-    rotateInto(src, rotBuf, dispAng);
-    panelBlit(0, 0, rotBuf, W, H);
-  } else if (flushBE && beBuf) {
-    for (int y = 0; y < H; y += 16) {
-      int n = Px::imin(16, H - y);
-      const uint32_t *s32 = (const uint32_t *)(src + y * W);
-      uint32_t *d32 = (uint32_t *)beBuf;
-      for (int i = 0; i < n * W / 2; i++) {
-        uint32_t v = s32[i];
-        d32[i] = ((v & 0x00FF00FFUL) << 8) | ((v >> 8) & 0x00FF00FFUL);
-      }
-      panelLock();
-      panel->draw16bitBeRGBBitmap(0, y, beBuf, W, n);
-      panelUnlock();
-    }
-  } else {
-    panelBlit(0, 0, src, W, H);
-  }
+void copyToFront(Rect r) {
+  int w = r.x1 - r.x0;
+  if (w == W) memcpy(front + r.y0 * W, fb + r.y0 * W, (size_t)(r.y1 - r.y0) * W * 2);
+  else
+    for (int y = r.y0; y < r.y1; y++) memcpy(front + y * W + r.x0, fb + y * W + r.x0, w * 2);
 }
-void present() {
-  bufTag[bufIdx(fb)] = drawTag;
-  drawTag = 0;
-  uint32_t t = micros();
-  blitFrame(fb);
-  flushUs = micros() - t;
-  shown = fb;
-  frames++;
-}
-// asynchronous: hand the buffer to the flush task and draw the next frame into the other one
-void presentAsync() {
-  bufTag[bufIdx(fb)] = drawTag;
-  drawTag = 0;
+// asynchronous: copy the changed rectangle and let the second core send it
+void presentRect(Rect r) {
   waitFlush();
-  flushSrc = fb;
-  shown = fb;
+  float a = dispAng;
+  copyToFront(r);
+  flushRect = r;
+  flushAng = a;
   flushBusy = true;
   xTaskNotifyGive(flushTaskH);
-  fb = bg = (fb == bufA) ? bufB : bufA;
-  gfx->setFB(fb);
   frames++;
+}
+// synchronous full frame (splash, maze, AOD, update screens)
+void present() {
+  waitFlush();
+  memcpy(front, fb, NPIX * 2);
+  panelLock();
+  applyPanelReqs();
+  sendRect({0, 0, W, H}, dispAng);
+  panelUnlock();
+  frames++;
+}
+void panelBlit(int x, int y, uint16_t *p, int w, int h) {
+  panelLock();
+  panel->draw16bitRGBBitmap(x, y, p, w, h);
+  panelUnlock();
 }
 
 void showScreen(const String &title, const String &body, uint16_t col) {
-  gfx->fillScreen(0);
+  clearFb();
   textC(title.c_str(), CY - 30, F_TITLE, col);
   String lines[6];
   int n = wrapText(body, lines, 6, 22);
-  for (int i = 0; i < n; i++) textC(lines[i].c_str(), CY + 12 + i * 24, F_BODY, C_TEXT);
+  for (int i = 0; i < n; i++) textC(lines[i].c_str(), CY + 12 + i * 24, F_BODY, C_DIM);
   present();
 }
 
@@ -1260,11 +829,11 @@ void loadCfg() {
   cfg.wifi = prefs.getBool("wifi", true);
   cfg.saver = prefs.getBool("saver", false);
   cfg.anim = prefs.getBool("anim", true);
-  cfg.wallId = prefs.getUChar("wall", 0) % 4;
+  cfg.accent = prefs.getUChar("accent", 0) % NACC;
   cfg.tswap = prefs.getBool("tswap", false);
-  cfg.autorot = prefs.getBool("autorot", true);
   cfg.tfx = prefs.getBool("tfx", false);
   cfg.tfy = prefs.getBool("tfy", false);
+  cfg.autorot = prefs.getBool("autorot", true);
 }
 void saveCfg() {
   prefs.putUChar("bright", cfg.bright);
@@ -1274,11 +843,11 @@ void saveCfg() {
   prefs.putBool("wifi", cfg.wifi);
   prefs.putBool("saver", cfg.saver);
   prefs.putBool("anim", cfg.anim);
-  prefs.putUChar("wall", cfg.wallId);
+  prefs.putUChar("accent", cfg.accent);
   prefs.putBool("tswap", cfg.tswap);
-  prefs.putBool("autorot", cfg.autorot);
   prefs.putBool("tfx", cfg.tfx);
   prefs.putBool("tfy", cfg.tfy);
+  prefs.putBool("autorot", cfg.autorot);
 }
 
 bool wifiSaved() {
@@ -1334,22 +903,19 @@ void stopPortal() {
   web.begin();
 }
 
+
 void aodDraw() {
-  gfx->fillScreen(0);
+  clearFb();
   struct tm t;
   bool ok = getNow(t);
   int off = ok ? ((t.tm_min % 5) - 2) * 5 : 0;
   char buf[24];
   if (ok) strftime(buf, sizeof(buf), "%H:%M", &t);
   else strcpy(buf, "--:--");
-  textAt(buf, CX + off, CY + 31 + off, F_AOD, RGB565(170, 172, 185), 1);
+  textAt(buf, CX + off, CY + 31 + off, F_AOD, RGB565(150, 150, 150), 1);
   if (ok) {
     snprintf(buf, sizeof(buf), "%s, %d %s", DAYS[t.tm_wday], t.tm_mday, MONTHS[t.tm_mon]);
-    textAt(buf, CX + off, CY - 52 + off, F_BODY, RGB565(110, 112, 125), 1);
-  }
-  if (bat.pct >= 0) {
-    snprintf(buf, sizeof(buf), "%d%%", bat.pct);
-    textAt(buf, CX + off, CY + 80 + off, F_SMALL, bat.charging ? C_GOOD : RGB565(110, 112, 125), 1);
+    textAt(buf, CX + off, CY - 52 + off, F_BODY, RGB565(90, 90, 90), 1);
   }
   present();
 }
@@ -1362,47 +928,43 @@ void sleepScreen() {
     top()->leave();
     depth--;
   }
-  tr.active = false;
+  fadePhase = 0;
+  fadeK = 1;
   gs.down = false;
   screenOn = false;
-  pmuRead();
+  dispAng = 0;
   if (cfg.aod) {
     aodDraw();
-    curBright = 30;
-    setBright(curBright);
+    wantBright = 30;
   } else {
-    gfx->fillScreen(0);
+    clearFb();
     present();
-    curBright = 0;
-    setBright(0);
-    panelPower(false);
+    wantBright = 0;
+    wantPower = 0;
   }
+  curBrightF = wantBright;
   setCpuFrequencyMhz(80);
-  applyWifi();
-  if (WiFi.getMode() != WIFI_OFF) esp_wifi_set_ps(WIFI_PS_MAX_MODEM);
+  wifiApplyReq = true;
 }
 void wakeScreen() {
   lastInput = millis();
   if (screenOn) return;
   setCpuFrequencyMhz(240);
-  if (!cfg.aod) panelPower(true);
-  curBright = 0;
-  setBright(0);
+  wantPower = 1;
+  curBrightF = 0;
+  wantBright = 0;
   screenOn = true;
-  dirty = true;
-  pmuRead();
-  applyWifi();
-  if (WiFi.getMode() != WIFI_OFF) esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
   stackS[0]->resume();
+  invalAll();
+  batReq = true;
+  wifiApplyReq = true;
 }
 
 void powerTick(uint32_t now) {
-  static uint32_t lastRamp = 0;
   if (!screenOn) return;
   Screen *s = top();
   int tgt = s->brightOverride() >= 0 ? s->brightOverride() : cfg.bright;
-  bool lock = s->keepAwake() || tmr.done || gs.down || portalActive;
-  // signed: lastInput can be a few ms newer than the loop's "now"
+  bool lock = s->keepAwake() || tmr.done || gs.down || portalActive || updState;
   int32_t idle = (int32_t)(millis() - lastInput), to = (int32_t)cfg.timeout * 1000;
   if (idle < 0) idle = 0;
   if (!lock && idle > to) {
@@ -1410,85 +972,82 @@ void powerTick(uint32_t now) {
     return;
   }
   if (!lock && idle + 4000 > to) tgt = Px::imax(4, tgt / 5);
-  if (curBright != tgt && now - lastRamp >= 12) {
-    lastRamp = now;
-    int d = tgt - curBright, st = Px::imax(2, abs(d) / 5);
-    curBright += d > 0 ? Px::imin(st, d) : Px::imax(-st, d);
-    setBright(curBright);
+  float out = tgt * fadeK * fadeK;
+  if (fadePhase) curBrightF = out;
+  else {
+    curBrightF += (out - curBrightF) * 0.22f;
+    if (fabsf(out - curBrightF) < 1.5f) curBrightF = out;
   }
+  wantBright = (int)(curBrightF + 0.5f);
 }
 
 // ======================================================================
-// Navigation and transitions
+// Navigation: a short dip of the panel brightness hides the switch (costs no drawing at all)
 // ======================================================================
-uint8_t inverseTrans(uint8_t t) {
-  switch (t) {
-    case TR_SLIDE_L: return TR_SLIDE_R;
-    case TR_SLIDE_R: return TR_SLIDE_L;
-    case TR_SLIDE_D: return TR_SLIDE_U;
-    case TR_SLIDE_U: return TR_SLIDE_D;
-    case TR_ZOOM_IN: return TR_ZOOM_OUT;
-    case TR_ZOOM_OUT: return TR_ZOOM_IN;
-    default: return t;
-  }
-}
-void startTrans(uint8_t type, int px, int py) {
-  top()->draw();
-  drawTag = 0;
-  memcpy(nbuf, fb, NPIX * 2);
-  tr.type = type;
-  tr.px = px;
-  tr.py = py;
-  tr.dur = (type == TR_ZOOM_IN || type == TR_ZOOM_OUT) ? 300 : 260;
-  tr.t0 = millis();
-  tr.active = true;
-}
-void navPush(Screen *s, uint8_t type, int px, int py) {
-  if (depth >= 8) return;
-  bool anim = cfg.anim && screenOn && type != TR_NONE && s->animated() && top()->animated();
-  if (anim) memcpy(snap, shown, NPIX * 2);
-  tr.active = false;
-  stackS[depth] = s;
-  stackT[depth] = type;
-  stackPX[depth] = px;
-  stackPY[depth] = py;
-  depth++;
-  s->enter();
-  dirty = true;
-  if (anim) startTrans(type, px, py);
-}
-void navPop() {
-  if (depth <= 1) return;
-  Screen *old = top();
-  uint8_t type = inverseTrans(stackT[depth - 1]);
-  int px = stackPX[depth - 1], py = stackPY[depth - 1];
-  bool anim = cfg.anim && screenOn && type != TR_NONE && old->animated() && stackS[depth - 2]->animated();
-  if (anim) memcpy(snap, shown, NPIX * 2);
-  tr.active = false;
-  old->leave();
-  depth--;
-  top()->resume();
-  dirty = true;
-  if (anim) startTrans(type, px, py);
-}
-void navHome() {
-  if (depth <= 1) return;
-  bool anim = cfg.anim && screenOn && top()->animated();
-  if (anim) memcpy(snap, shown, NPIX * 2);
-  tr.active = false;
-  while (depth > 1) {
+void doNav(uint8_t op, Screen *s, uint8_t t) {
+  if (op == NAV_PUSH) {
+    if (depth >= 8) return;
+    stackS[depth] = s;
+    stackT[depth] = t;
+    depth++;
+    s->enter();
+  } else if (op == NAV_POP) {
+    if (depth <= 1) return;
     top()->leave();
     depth--;
+    top()->resume();
+  } else if (op == NAV_HOME) {
+    while (depth > 1) {
+      top()->leave();
+      depth--;
+    }
+    top()->resume();
   }
-  top()->resume();
-  dirty = true;
-  if (anim) startTrans(TR_ZOOM_OUT, CX, CY);
+  invalAll();
 }
-void refreshFade() {
-  if (!cfg.anim) { dirty = true; return; }
-  memcpy(snap, shown, NPIX * 2);
-  startTrans(TR_FADE, CX, CY);
+void requestNav(uint8_t op, Screen *s, uint8_t t) {
+  if (op == NAV_PUSH && depth >= 8) return;
+  if ((op == NAV_POP || op == NAV_HOME) && depth <= 1) return;
+  bool direct = top()->direct() || (op == NAV_PUSH && s && s->direct());
+  if (!cfg.anim || !screenOn || fadePhase || direct) {
+    doNav(op, s, t);
+    return;
+  }
+  pendOp = op;
+  pendS = s;
+  pendT = t;
+  fadePhase = 1;
+  fadeT0 = millis();
 }
+void navPush(Screen *s, uint8_t type) { requestNav(NAV_PUSH, s, type); }
+void navPop() { requestNav(NAV_POP, nullptr, TR_NONE); }
+void navHome() { requestNav(NAV_HOME, nullptr, TR_NONE); }
+
+void fadeTick(uint32_t now) {
+  if (fadePhase == 1) {
+    float e = (int32_t)(now - fadeT0) / 70.0f;
+    fadeK = 1 - Px::clampf(e, 0, 1);
+    if (e >= 1) {
+      fadeK = 0;
+      doNav(pendOp, pendS, pendT);
+      pendOp = NAV_NONE;
+      fadePhase = 2;
+      fadeT0 = 0;
+    }
+  } else if (fadePhase == 2) {
+    if (!fadeT0) {
+      if (!dirtyAny && !flushBusy) fadeT0 = now;  // new screen fully on the glass: fade in
+    } else {
+      float e = (int32_t)(now - fadeT0) / 150.0f;
+      fadeK = Px::clampf(e, 0, 1);
+      if (e >= 1) {
+        fadeK = 1;
+        fadePhase = 0;
+      }
+    }
+  }
+}
+
 bool trySwipeBack(int dx, int dy) {
   if (depth <= 1) return false;
   if (abs(dx) < 70 || abs(dx) < abs(dy) * 1.4f) return false;
@@ -1503,76 +1062,13 @@ void Screen::onUp(int x, int y, int dx, int dy, float vx, float vy, bool tap) {
   if (!tap) trySwipeBack(dx, dy);
 }
 
-void compose(float e) {
-  int s;
-  switch (tr.type) {
-    case TR_SLIDE_L:
-      s = (int)(e * W);
-      for (int y = 0; y < H; y++) {
-        uint16_t *o = fb + y * W;
-        memcpy(o, snap + y * W + s, (W - s) * 2);
-        memcpy(o + (W - s), nbuf + y * W, s * 2);
-      }
-      break;
-    case TR_SLIDE_R:
-      s = (int)(e * W);
-      for (int y = 0; y < H; y++) {
-        uint16_t *o = fb + y * W;
-        memcpy(o, nbuf + y * W + (W - s), s * 2);
-        memcpy(o + s, snap + y * W, (W - s) * 2);
-      }
-      break;
-    case TR_SLIDE_D:
-      s = (int)(e * H);
-      for (int y = 0; y < H; y++) memcpy(fb + y * W, y < s ? nbuf + (H - s + y) * W : snap + (y - s) * W, W * 2);
-      break;
-    case TR_SLIDE_U:
-      s = (int)(e * H);
-      for (int y = 0; y < H; y++) memcpy(fb + y * W, y < H - s ? snap + (y + s) * W : nbuf + (y - (H - s)) * W, W * 2);
-      break;
-    case TR_ZOOM_IN:
-    case TR_ZOOM_OUT: {
-      float far = 0;
-      int cxs[4] = {0, W, 0, W}, cys[4] = {0, 0, H, H};
-      for (int k = 0; k < 4; k++) far = fmaxf(far, hypotf(cxs[k] - tr.px, cys[k] - tr.py));
-      bool in = tr.type == TR_ZOOM_IN;
-      float r = in ? e * far : (1 - e) * far;
-      uint16_t *base = in ? snap : nbuf, *top = in ? nbuf : snap;
-      for (int y = 0; y < H; y++) {
-        memcpy(fb + y * W, base + y * W, W * 2);
-        float dy = y + 0.5f - tr.py;
-        if (fabsf(dy) >= r) continue;
-        float hw = sqrtf(r * r - dy * dy);
-        int x0 = Px::imax(0, (int)(tr.px - hw)), x1 = Px::imin(W, (int)(tr.px + hw));
-        if (x1 > x0) memcpy(fb + y * W + x0, top + y * W + x0, (x1 - x0) * 2);
-      }
-      break;
-    }
-    default: {
-      int a = (int)(e * 32);
-      for (int i = 0; i < NPIX; i++) fb[i] = Px::mix(nbuf[i], snap[i], a);
-    }
-  }
-}
-void transStep(uint32_t now) {
-  float e = (int32_t)(millis() - tr.t0) / (float)tr.dur;
-  if (e < 0) e = 0;
-  if (e >= 1) e = 1;
-  compose(Px::ease(e));
-  presentAsync();
-  if (e >= 1) {
-    tr.active = false;
-    dirty = true;
-  }
-}
-
 // ======================================================================
-// Input: gestures and buttons
+// Input
 // ======================================================================
 void onPwr() {
   if (!screenOn) { wakeScreen(); return; }
   lastInput = millis();
-  if (tmr.done) { tmr.done = false; dirty = true; return; }
+  if (tmr.done) { tmr.done = false; invalAll(); return; }
   if (depth > 1) navHome();
   else sleepScreen();
 }
@@ -1591,7 +1087,7 @@ void gestureFeed(bool p, int x, int y, uint32_t now) {
     gs.y0 = gs.y = gs.ly = y;
     gs.t0 = gs.lt = now;
     gs.vx = gs.vy = 0;
-    gs.ignore = (!screenOn && !sim.active) || tr.active;
+    gs.ignore = (!screenOn && !sim.active) || fadePhase != 0;
     if (!screenOn) {
       wakeScreen();
       if (gs.ignore) return;
@@ -1670,10 +1166,32 @@ void inputTick(uint32_t now) {
   }
 }
 
-// ======================================================================
-// Messages
-// ======================================================================
 void addMessage(const String &text, const String &from);
+void openByKey(const String &k);
+void postCmd(uint8_t type, const String &s) {
+  UiCmd c;
+  c.type = type;
+  strncpy(c.s, s.c_str(), sizeof(c.s) - 1);
+  c.s[sizeof(c.s) - 1] = 0;
+  xQueueSend(uiQ, &c, 0);
+}
+void uiCmds() {
+  UiCmd c;
+  while (xQueueReceive(uiQ, &c, 0) == pdTRUE) {
+    switch (c.type) {
+      case CMD_PWR: onPwr(); break;
+      case CMD_BACK: onBack(); break;
+      case CMD_WAKE: wakeScreen(); break;
+      case CMD_APP: openByKey(c.s); break;
+      case CMD_TEXT: addMessage(c.s, "веб"); break;
+      case CMD_REFRESH:
+        wakeScreen();
+        stackS[0]->resume();
+        invalAll();
+        break;
+    }
+  }
+}
 
 // ======================================================================
 // Tilt maze (QMI8658 accelerometer)
@@ -1684,12 +1202,7 @@ float ringR[RINGS + 1];
 uint8_t openIn[RINGS][24], openCW[RINGS][24], visited[RINGS][24];
 bool mazeAbort = false;
 
-void loadTilt();
-bool imuAccel(float &ax, float &ay);
-void bgService() {
-  web.handleClient();
-  if (otaStarted) ArduinoOTA.handle();
-}
+void bgService() { vTaskDelay(1); }  // the web page runs on its own task now
 
 int parentOf(int r, int j) {
   if (r == 1) return 0;
@@ -2061,376 +1574,297 @@ void mazeLoop() {
 // ======================================================================
 // Screens
 // ======================================================================
-void faceDigital() {
-  struct tm t;
-  bool ok = getNow(t);
-  char buf[40], pb[12];
-  if (ok) snprintf(buf, sizeof(buf), "%s, %d %s", DAYS[t.tm_wday], t.tm_mday, MONTHS[t.tm_mon]);
-  else strcpy(buf, "час не задано");
-  if (bat.pct >= 0) snprintf(pb, sizeof(pb), "%d%%", bat.pct);
-  else strcpy(pb, "USB");
-  bool wf = WiFi.status() == WL_CONNECTED;
-  uint32_t key = strHash(buf) ^ (strHash(pb) * 31) ^ (wf ? 0x55 : 0) ^ (bat.charging ? 0xAA00 : 0) ^ 0xD1;
-  if (!useCache(CA_FACE, key)) {
-    paintWall();
-    ringAA(CX, CY, 221, 2, 0xFFFF, 5);
-    int tw = textW(buf, F_BODY);
-    glass(CX, CY - 112, tw / 2 + 24, 23, 23, 0, 0);
-    textC(buf, CY - 105, F_BODY, C_TEXT);
-    int pw = textW(pb, F_BODY);
-    int total = 32 + 6 + pw + (wf ? 34 : 0);
-    glass(CX, CY + 112, total / 2 + 22, 23, 23, 0, 0);
-    int x = CX - total / 2;
-    drawBattery(x, CY + 112);
-    textAt(pb, x + 38, CY + 119, F_BODY, C_TEXT, 0);
-    if (wf) drawWifiIcon(x + total - 12, CY + 120, C_TEXT);
-    storeCache(CA_FACE, key);
+uint16_t fadeTo(uint16_t c, float k) { return Px::mix(c, 0, (int)(Px::clampf(k, 0, 1) * 32 + 0.5f)); }
+String onOff(bool v) { return v ? "увімкнено" : "вимкнено"; }
+void setBrightPct(int v) { cfg.bright = Px::imax(10, v * 255 / 100); }
+void drawBolt(float x, float y, float s, uint16_t c) {
+  lineAA(x + 2.5f * s, y - 7 * s, x - 2.5f * s, y + 0.5f * s, 2.2f * s, c, 32);
+  lineAA(x - 2.5f * s, y + 0.5f * s, x + 2.5f * s, y - 0.5f * s, 2.2f * s, c, 32);
+  lineAA(x + 2.5f * s, y - 0.5f * s, x - 2.5f * s, y + 7 * s, 2.2f * s, c, 32);
+}
+// invalidate the pixels an arc can touch between two angles (clock degrees)
+void invalArc(float r, float th, float a0, float a1) {
+  if (a1 < a0) { invalAll(); return; }
+  for (float a = a0;; a += 8) {
+    if (a > a1) a = a1;
+    float rr = a * DEG_TO_RAD;
+    invalCircle(CX + sinf(rr) * r, CY - cosf(rr) * r, th);
+    if (a >= a1) break;
   }
-  if (ok) arcAA(CX, CY, 221, 5, 0, (t.tm_sec + 1) * 6.0f, C_ACCENT, 32);
-  if (ok) strftime(buf, sizeof(buf), "%H:%M", &t);
-  else strcpy(buf, "--:--");
-  textC(buf, CY + 46, F_TIME, ok ? C_TEXT : C_DIM);
 }
 
-void hand(float deg, float len, float tail, float w, uint16_t col) {
+// ---------------- watch face ----------------
+void handPts(float deg, float len, float tail, float &x0, float &y0, float &x1, float &y1) {
   float a = deg * DEG_TO_RAD, sa = sinf(a), ca = cosf(a);
-  lineAA(CX - sa * tail + 3, CY + ca * tail + 4, CX + sa * len + 3, CY - ca * len + 4, w + 2, 0, 12);
-  lineAA(CX - sa * tail, CY + ca * tail, CX + sa * len, CY - ca * len, w, col, 32);
+  x0 = CX - sa * tail; y0 = CY + ca * tail;
+  x1 = CX + sa * len; y1 = CY - ca * len;
 }
-void faceAnalog() {
-  struct tm t;
-  bool ok = getNow(t);
-  char buf[16];
-  uint32_t key = 0xA7A0 ^ (ok ? t.tm_mday * 977 + t.tm_wday * 13 : 1) ^ ((bat.pct + 2) << 20) ^ (bat.charging ? 0x5A5A : 0);
-  if (!useCache(CA_FACE, key)) {
-  paintWall();
-  for (int i = 0; i < 60; i++) {
-    float a = i * 6 * DEG_TO_RAD, sa = sinf(a), ca = cosf(a);
-    if (i % 5 == 0) lineAA(CX + sa * 198, CY - ca * 198, CX + sa * 216, CY - ca * 216, 5, C_TEXT, 32);
-    else fillCircleAA(CX + sa * 212, CY - ca * 212, 1.6f, C_DIM, 32);
-  }
-  textC("12", CY - 156, F_TITLE, C_TEXT);
-  textC("6", CY + 180, F_TITLE, C_TEXT);
-  textAt("3", CX + 168, CY + 12, F_TITLE, C_TEXT, 1);
-  textAt("9", CX - 168, CY + 12, F_TITLE, C_TEXT, 1);
-  glass(CX, CY - 90, 44, 44, 44, 0, 0);
-  ringAA(CX, CY - 90, 32, 4, 0xFFFF, 6);
-  if (bat.pct > 0) arcAA(CX, CY - 90, 32, 4, 0, bat.pct * 3.6f, bat.charging ? C_GOOD : C_ACCENT, 32);
-  if (bat.pct >= 0) snprintf(buf, sizeof(buf), "%d%%", bat.pct);
-  else strcpy(buf, "USB");
-  textC(buf, CY - 85, F_SMALL, C_TEXT);
-  glass(CX, CY + 90, 44, 44, 44, 0, 0);
-  if (ok) {
-    textC(DAYS[t.tm_wday], CY + 76, F_SMALL, C_ACCENT);
-    snprintf(buf, sizeof(buf), "%d", t.tm_mday);
-    textC(buf, CY + 112, F_NUM2, C_TEXT);
-  }
-  storeCache(CA_FACE, key);
-  }
-  if (ok) {
-    float hA = ((t.tm_hour % 12) + t.tm_min / 60.0f) * 30, mA = (t.tm_min + t.tm_sec / 60.0f) * 6;
-    hand(hA, 118, 18, 11, C_TEXT);
-    hand(mA, 182, 18, 7, C_TEXT);
-    hand(t.tm_sec * 6.0f, 202, 40, 2.5f, C_ACCENT);
-  }
-  fillCircleAA(CX, CY, 10, C_TEXT, 32);
-  fillCircleAA(CX, CY, 5, C_ACCENT, 32);
+void invalHand(float deg, float len, float tail, float w) {
+  float x0, y0, x1, y1;
+  handPts(deg, len, tail, x0, y0, x1, y1);
+  inval((int)(fminf(x0, x1) - w - 2), (int)(fminf(y0, y1) - w - 2), (int)(fmaxf(x0, x1) + w + 3), (int)(fmaxf(y0, y1) + w + 3));
+}
+void drawHand(float deg, float len, float tail, float w, uint16_t col) {
+  float x0, y0, x1, y1;
+  handPts(deg, len, tail, x0, y0, x1, y1);
+  lineAA(x0, y0, x1, y1, w, col, 32);
 }
 
 class FaceScreen : public Screen {
  public:
-  int lastSec = -1;
-  uint32_t lastBat = 0;
+  int lastSec = -1, lastMin = -1, lastDay = -1, lastPct = -9, lastUnread = -1, shownSec = 0;
+  bool lastChg = false, lastOk = false;
+  float dotA = 0, dotFrom = 0, dotTo = 0;
+  uint32_t dotT0 = 0;
+  bool dotAnim = false;
   const char *name() { return "face"; }
   bool backByEdge() { return false; }
-  void enter() { lastSec = -1; }
-  void resume() { lastSec = -1; }
+  void enter() { lastMin = -1; }
+  void resume() { lastMin = -1; }
+  static void dotPos(float a, float &x, float &y) {
+    float r = a * DEG_TO_RAD;
+    x = CX + sinf(r) * 216;
+    y = CY - cosf(r) * 216;
+  }
   bool tick(uint32_t now) {
     struct tm t;
-    getNow(t);
-    if (t.tm_sec == lastSec) return false;
-    lastSec = t.tm_sec;
-    if (now - lastBat > 10000) { lastBat = now; pmuRead(); }
-    return true;
+    bool ok = getNow(t);
+    if (lastMin < 0 || ok != lastOk) {
+      lastOk = ok; lastMin = t.tm_min; lastDay = t.tm_mday; lastSec = t.tm_sec; shownSec = t.tm_sec;
+      lastPct = bat.pct; lastChg = bat.charging; lastUnread = unread;
+      dotA = dotTo = t.tm_sec * 6.0f;
+      dotAnim = false;
+      return true;
+    }
+    bool analog = cfg.face == 1;
+    if (t.tm_min != lastMin) {
+      lastMin = t.tm_min;
+      if (analog) invalAll();
+      else inval(CX - 175, CY - 54, CX + 175, CY + 54);
+    }
+    if (t.tm_mday != lastDay) { lastDay = t.tm_mday; invalAll(); }
+    if (bat.pct != lastPct || bat.charging != lastChg) {
+      lastPct = bat.pct; lastChg = bat.charging;
+      if (analog) inval(CX - 70, CY - 104, CX + 70, CY - 70);
+      else inval(CX - 90, CY + 70, CX + 90, CY + 102);
+    }
+    if (unread != lastUnread) { lastUnread = unread; invalCircle(CX, CY + 124, 6); }
+    if (t.tm_sec != lastSec) {
+      lastSec = t.tm_sec;
+      if (analog) {
+        invalHand(shownSec * 6.0f, 198, 36, 3);
+        shownSec = t.tm_sec;
+        invalHand(shownSec * 6.0f, 198, 36, 3);
+        invalCircle(CX, CY, 10);
+      } else {
+        dotFrom = dotA;
+        dotTo = t.tm_sec * 6.0f;
+        if (dotTo < dotFrom - 180) dotTo += 360;
+        dotT0 = now;
+        dotAnim = cfg.anim;
+        if (!cfg.anim) moveDot(dotTo);
+      }
+    }
+    if (dotAnim) {
+      float e = (int32_t)(now - dotT0) / 260.0f;
+      if (e >= 1) { e = 1; dotAnim = false; }
+      moveDot(dotFrom + (dotTo - dotFrom) * Px::ease(e));
+    }
+    return false;
+  }
+  void moveDot(float a) {
+    float x, y;
+    dotPos(dotA, x, y);
+    invalCircle(x, y, 7);
+    dotA = a >= 360 ? a - 360 : a;
+    dotPos(dotA, x, y);
+    invalCircle(x, y, 7);
+  }
+  void drawDigital(struct tm &t, bool ok) {
+    char buf[40];
+    for (int i = 0; i < 12; i++) {
+      float a = i * 30 * DEG_TO_RAD;
+      fillCircleAA(CX + sinf(a) * 216, CY - cosf(a) * 216, i % 3 ? 1.5f : 2.4f, i % 3 ? C_FAINT : RGB565(90, 90, 90), 32);
+    }
+    if (ok) {
+      float x, y;
+      dotPos(dotA, x, y);
+      fillCircleAA(x, y, 5.5f, C_ACCENT, 32);
+      snprintf(buf, sizeof(buf), "%s, %d %s", DAYS[t.tm_wday], t.tm_mday, MONTHS[t.tm_mon]);
+      textC(buf, CY - 80, F_BODY, C_DIM);
+      strftime(buf, sizeof(buf), "%H:%M", &t);
+      textC(buf, CY + 46, F_TIME, C_TEXT);
+    } else {
+      textC("час не задано", CY - 80, F_BODY, C_DIM);
+      textC("--:--", CY + 46, F_TIME, C_FAINT);
+    }
+    drawBatteryLine(CY + 92);
+    if (unread) fillCircleAA(CX, CY + 124, 4, C_ACCENT, 32);
+  }
+  void drawBatteryLine(int y) {
+    char b[12];
+    if (bat.pct >= 0) snprintf(b, sizeof(b), "%d%%", bat.pct);
+    else strcpy(b, "USB");
+    uint16_t col = bat.charging ? C_GOOD : (bat.pct >= 0 && bat.pct < 15 ? C_WARN : C_DIM);
+    int w = textW(b, F_BODY), x = CX - w / 2 + (bat.charging ? 7 : 0);
+    if (bat.charging) drawBolt(x - 12, y - 7, 1.0f, col);
+    textAt(b, x, y, F_BODY, col, 0);
+  }
+  void drawAnalog(struct tm &t, bool ok) {
+    char buf[16];
+    for (int i = 0; i < 12; i++) {
+      float a = i * 30 * DEG_TO_RAD, sa = sinf(a), ca = cosf(a);
+      bool major = i % 3 == 0;
+      lineAA(CX + sa * (major ? 196 : 204), CY - ca * (major ? 196 : 204), CX + sa * 218, CY - ca * 218, major ? 4 : 2.5f,
+             major ? C_TEXT : RGB565(100, 100, 100), 32);
+    }
+    if (bat.pct >= 0) snprintf(buf, sizeof(buf), "%d%%", bat.pct);
+    else strcpy(buf, "USB");
+    textC(buf, CY - 80, F_SMALL, bat.charging ? C_GOOD : C_DIM);
+    if (ok) {
+      snprintf(buf, sizeof(buf), "%s %d", DAYS[t.tm_wday], t.tm_mday);
+      textC(buf, CY + 92, F_SMALL, C_DIM);
+      drawHand(((t.tm_hour % 12) + t.tm_min / 60.0f) * 30, 112, 16, 8, C_TEXT);
+      drawHand(t.tm_min * 6.0f, 178, 16, 5, C_TEXT);
+      drawHand(shownSec * 6.0f, 198, 36, 2.2f, C_ACCENT);
+    }
+    fillCircleAA(CX, CY, 7, C_TEXT, 32);
+    fillCircleAA(CX, CY, 3.5f, C_ACCENT, 32);
+    if (unread) fillCircleAA(CX, CY + 124, 4, C_ACCENT, 32);
   }
   void draw() {
-    if (cfg.face == 1) faceAnalog();
-    else faceDigital();
+    struct tm t;
+    bool ok = getNow(t);
+    if (cfg.face == 1) drawAnalog(t, ok);
+    else drawDigital(t, ok);
   }
   void onUp(int x, int y, int dx, int dy, float vx, float vy, bool tap) {
     if (tap) return;
     if (abs(dx) > abs(dy)) {
-      if (dx < -60 || vx < -600) navPush(scrHub, TR_SLIDE_L, CX, CY);
-      else if (dx > 60 || vx > 600) navPush(appScr[6], TR_SLIDE_R, CX, CY);
+      if (dx < -60 || vx < -600) navPush(scrApps, TR_SLIDE_L);
+      else if (dx > 60 || vx > 600) navPush(appScr[6], TR_SLIDE_R);
     } else if (dy > 60 && y - dy < 170) {
-      navPush(scrQuick, TR_SLIDE_D, CX, CY);
+      navPush(scrQuick, TR_SLIDE_D);
     } else if (dy < -60) {
-      navPush(scrHub, TR_ZOOM_IN, CX, CY);
+      navPush(scrApps, TR_SLIDE_U);
     }
   }
   void onLong(int x, int y) {
     cfg.face = (cfg.face + 1) % 2;
     saveCfg();
-    refreshFade();
+    lastMin = -1;
+    invalAll();
   }
 };
 
-class HubScreen : public Screen {
- public:
-  float rot = 0, vel = 0, rot0 = 0, prevA = 0, accA = 0, target = 0;
-  bool dragging = false, anim = false, hasTarget = false, around = false;
-  uint32_t lastT = 0;
-  float SP = 360.0f / NAPPS;
-  const char *name() { return "hub"; }
-  float angOf(int x, int y) { return atan2f(x - CX, -(y - CY)) * RAD_TO_DEG; }
-  int focused() {
-    int k = (int)lroundf(-rot / SP);
-    return ((k % NAPPS) + NAPPS) % NAPPS;
-  }
-  float iconAng(int k) { return k * SP + rot; }
-  void iconPos(int k, int &x, int &y) {
-    float a = iconAng(k) * DEG_TO_RAD;
-    x = CX + (int)(sinf(a) * 178);
-    y = CY - (int)(cosf(a) * 178);
-  }
-  void draw() {
-    int f = focused();
-    uint32_t tag = 0x48550000UL ^ (f + 1) ^ (wallGen << 8);
-    if (bufTag[bufIdx(fb)] == tag && cacheValid(CA_HUB, 1)) {
-      restoreAnnulus(caches[CA_HUB], 128, 228);  // only the icon ring moved
-    } else {
-      if (!useCache(CA_HUB, 1)) {
-        paintWall();
-        glass(CX, CY, 116, 116, 116, 0, 0);
-        storeCache(CA_HUB, 1);
+// ---------------- icons (stroke glyphs) ----------------
+void drawWifiIcon(float cx, float cy, uint16_t col) {
+  fillCircleAA(cx, cy, 2.2f, col, 32);
+  arcAA(cx, cy, 6.5f, 2.2f, 315, 405, col, 32);
+  arcAA(cx, cy, 11.5f, 2.2f, 315, 405, col, 32);
+  arcAA(cx, cy, 16.5f, 2.2f, 315, 405, col, 32);
+}
+void drawGlyph(int id, float cx, float cy, float s, uint16_t col, uint16_t hole) {
+  switch (id) {
+    case 0:  // gear
+      for (int k = 0; k < 8; k++) {
+        float a = k * 45 * DEG_TO_RAD;
+        lineAA(cx + sinf(a) * 12 * s, cy - cosf(a) * 12 * s, cx + sinf(a) * 19 * s, cy - cosf(a) * 19 * s, 7 * s, col, 32);
       }
-      fillCircleAA(CX, CY - 26, 58, APPS[f].c1, 5);
-      drawIcon(f, CX, CY - 26, 44);
-      textC(APPS[f].name, CY + 58, F_BODY, C_TEXT);
-    }
-    for (int k = 0; k < NAPPS; k++) {
-      int x, y;
-      iconPos(k, x, y);
-      if (k == f) ringAA(x, y, ICON_R + 7, 2.5f, 0xFFFF, 22);
-      blitIcon(k, x, y);
-    }
-    drawTag = tag;
+      ringAA(cx, cy, 11 * s, 7 * s, col, 32);
+      break;
+    case 1:  // maze
+      arcAA(cx, cy, 19 * s, 3.4f * s, 30, 330, col, 32);
+      arcAA(cx, cy, 11.5f * s, 3.4f * s, 210, 480, col, 32);
+      lineAA(cx, cy - 11.5f * s, cx, cy - 19 * s, 3.4f * s, col, 32);
+      fillCircleAA(cx, cy, 4 * s, col, 32);
+      break;
+    case 2:  // level
+      ringAA(cx, cy, 18 * s, 3 * s, col, 32);
+      fillCircleAA(cx + 5 * s, cy - 3 * s, 6.5f * s, col, 32);
+      break;
+    case 3:  // stopwatch
+      ringAA(cx, cy + 3 * s, 15 * s, 3.4f * s, col, 32);
+      lineAA(cx, cy - 13 * s, cx, cy - 19 * s, 3.6f * s, col, 32);
+      lineAA(cx - 5 * s, cy - 20 * s, cx + 5 * s, cy - 20 * s, 3.6f * s, col, 32);
+      lineAA(cx, cy + 3 * s, cx + 6 * s, cy - 5 * s, 3 * s, col, 32);
+      break;
+    case 4:  // hourglass
+      lineAA(cx - 11 * s, cy - 18 * s, cx + 11 * s, cy - 18 * s, 3.4f * s, col, 32);
+      lineAA(cx - 11 * s, cy + 18 * s, cx + 11 * s, cy + 18 * s, 3.4f * s, col, 32);
+      lineAA(cx - 9 * s, cy - 17 * s, cx + 9 * s, cy + 17 * s, 3 * s, col, 32);
+      lineAA(cx + 9 * s, cy - 17 * s, cx - 9 * s, cy + 17 * s, 3 * s, col, 32);
+      break;
+    case 5:  // bulb
+      fillCircleAA(cx, cy - 5 * s, 11 * s, col, 32);
+      rrectAA(cx, cy + 8 * s, 5 * s, 4 * s, 1.5f * s, col, 32);
+      lineAA(cx - 4 * s, cy + 15 * s, cx + 4 * s, cy + 15 * s, 3 * s, col, 32);
+      break;
+    case 6:  // speech bubble
+      rrectAA(cx, cy - 3 * s, 17 * s, 12 * s, 7 * s, col, 32);
+      lineAA(cx - 6 * s, cy + 6 * s, cx - 12 * s, cy + 16 * s, 5 * s, col, 32);
+      for (int k = -1; k <= 1; k++) fillCircleAA(cx + k * 7 * s, cy - 3 * s, 2.3f * s, hole, 32);
+      break;
+    case 7:  // info
+      fillCircleAA(cx, cy - 13 * s, 3.8f * s, col, 32);
+      lineAA(cx, cy - 3 * s, cx, cy + 15 * s, 6 * s, col, 32);
+      break;
   }
-  void onDown(int x, int y) {
-    dragging = true;
-    anim = hasTarget = false;
-    vel = 0;
-    rot0 = rot;
-    around = hypotf(x - CX, y - CY) > 70;
-    prevA = angOf(x, y);
-    accA = 0;
-    lastT = millis();
-  }
-  void onDrag(int x, int y, int dx, int dy) {
-    float before = rot;
-    if (around) {
-      float a = angOf(x, y), d = a - prevA;
-      while (d > 180) d -= 360;
-      while (d < -180) d += 360;
-      prevA = a;
-      accA += d;
-      rot = rot0 + accA;
-    } else {
-      rot = rot0 + dx * 0.35f;
-    }
-    uint32_t now = millis();
-    float dt = (now - lastT) / 1000.0f;
-    if (dt > 0.001f) vel = vel * 0.5f + (rot - before) / dt * 0.5f;
-    lastT = now;
-    dirty = true;
-  }
-  void onUp(int x, int y, int dx, int dy, float vx, float vy, bool tap) {
-    dragging = false;
-    uint32_t still = millis() - lastT;
-    lastT = millis();
-    if (tap) {
-      vel = 0;
-      for (int k = 0; k < NAPPS; k++) {
-        int ix, iy;
-        iconPos(k, ix, iy);
-        if (hypotf(x - ix, y - iy) < 40) {
-          if (k == focused()) openApp(k, ix, iy);
-          else {
-            float a = iconAng(k);
-            a -= 360 * floorf((a + 180) / 360);
-            target = rot - a;
-            hasTarget = true;
-            anim = true;
-          }
-          return;
-        }
-      }
-      if (hypotf(x - CX, y - CY) < 116) openApp(focused(), CX, CY);
-      return;
-    }
-    if (dy > 90 && abs(dx) < 60 && y - dy < 170) {
-      navPop();
-      return;
-    }
-    if (still > 90) vel = 0;
-    anim = true;
-  }
-  void openApp(int k, int x, int y) { navPush(appScr[k], TR_ZOOM_IN, x, y); }
-  bool tick(uint32_t t) {
-    if (dragging || !anim) return false;
-    float dt = Px::clampf((int32_t)(t - lastT) / 1000.0f, 0, 0.05f);
-    lastT = t;
-    if (!hasTarget && fabsf(vel) > 40) {
-      rot += vel * dt;
-      vel *= powf(0.04f, dt);
-      return true;
-    }
-    float tgt = hasTarget ? target : roundf(rot / SP) * SP;
-    float diff = tgt - rot;
-    if (fabsf(diff) < 0.3f) {
-      rot = tgt;
-      anim = hasTarget = false;
-      rot -= 360 * floorf(rot / 360);
-      return true;
-    }
-    rot += diff * fminf(1, dt * 12);
-    return true;
-  }
-};
+}
 
-class QuickScreen : public Screen {
- public:
-  bool sliding = false;
-  const char *name() { return "quick"; }
-  float tx(int i) { return CX - 138 + i * 92; }
-  bool isOn(int i) { return i == 0 ? cfg.wifi : i == 1 ? cfg.saver : i == 2 ? cfg.aod : false; }
-  void glyph(int i, float cx, float cy, uint16_t col) {
-    if (i == 0) drawWifiIcon(cx, cy + 8, col);
-    else if (i == 1) {
-      rrectStrokeAA(cx, cy + 2, 8, 13, 2.5f, 2, col, 32);
-      rrectAA(cx, cy - 13, 3.5f, 1.5f, 1, col, 32);
-      lineAA(cx + 2, cy - 5, cx - 3, cy + 3, 2.4f, col, 32);
-      lineAA(cx - 3, cy + 3, cx + 3, cy + 2, 2.4f, col, 32);
-      lineAA(cx + 3, cy + 2, cx - 2, cy + 9, 2.4f, col, 32);
-    } else if (i == 2) {
-      ringAA(cx, cy, 13, 2.4f, col, 32);
-      lineAA(cx, cy, cx, cy - 8, 2.4f, col, 32);
-      lineAA(cx, cy, cx + 6, cy + 2, 2.4f, col, 32);
-    } else {
-      drawGlyph(5, cx, cy + 2, 0.62f, col);
-    }
-  }
-  void draw() {
-    paintDim();
-    struct tm t;
-    char buf[40];
-    if (getNow(t)) strftime(buf, sizeof(buf), "%H:%M", &t);
-    else strcpy(buf, "--:--");
-    textC(buf, CY - 116, F_TITLE, C_TEXT);
-    if (bat.pct >= 0) snprintf(buf, sizeof(buf), bat.charging ? "%d%%, заряджається" : "%d%%", bat.pct);
-    else strcpy(buf, "живлення USB");
-    textC(buf, CY - 88, F_SMALL, C_DIM);
-    static const char *L[4] = {"Wi-Fi", "Еко", "AOD", "Світло"};
-    for (int i = 0; i < 4; i++) {
-      bool on = isOn(i);
-      glass(tx(i), CY - 30, 36, 36, 36, C_ACCENT, on ? 16 : 0);
-      glyph(i, tx(i), CY - 30, on ? 0xFFFF : C_DIM);
-      textAt(L[i], tx(i), CY + 24, F_SMALL, on ? C_ACCENT : C_DIM, 1);
-    }
-    glass(CX, CY + 72, 150, 27, 27, 0, 0);
-    float f = (cfg.bright - 10) / 245.0f, w = 46 + f * (292 - 46);
-    rrectAA(CX - 146 + w / 2, CY + 72, w / 2, 23, 23, C_ACCENT, 18);
-    fillCircleAA(CX - 124, CY + 72, 6, C_TEXT, 32);
-    for (int k = 0; k < 8; k++) {
-      float a = k * 45 * DEG_TO_RAD;
-      lineAA(CX - 124 + sinf(a) * 9, CY + 72 - cosf(a) * 9, CX - 124 + sinf(a) * 12, CY + 72 - cosf(a) * 12, 1.8f, C_TEXT, 32);
-    }
-    glass(CX, CY + 140, 76, 21, 21, 0, 0);
-    textC("Налаштування", CY + 145, F_SMALL, C_TEXT);
-  }
-  bool inSlider(int x, int y) { return abs(y - (CY + 72)) < 34 && abs(x - CX) < 160; }
-  void setFromX(int x) {
-    float f = Px::clampf((x - (CX - 140)) / 280.0f, 0, 1);
-    cfg.bright = 10 + (int)(f * 245);
-    dirty = true;
-  }
-  void onDown(int x, int y) {
-    sliding = inSlider(x, y);
-    if (sliding) setFromX(x);
-  }
-  void onDrag(int x, int y, int dx, int dy) {
-    if (sliding) setFromX(x);
-  }
-  void onUp(int x, int y, int dx, int dy, float vx, float vy, bool tap) {
-    if (sliding) {
-      sliding = false;
-      saveCfg();
-      return;
-    }
-    if (tap) {
-      for (int i = 0; i < 4; i++)
-        if (hypotf(x - tx(i), y - (CY - 30)) < 42) {
-          if (i == 0) { cfg.wifi = !cfg.wifi; applyWifi(); }
-          else if (i == 1) { cfg.saver = !cfg.saver; applyWifi(); }
-          else if (i == 2) cfg.aod = !cfg.aod;
-          else { navPush(appScr[5], TR_ZOOM_IN, x, y); return; }
-          saveCfg();
-          dirty = true;
-          return;
-        }
-      if (abs(y - (CY + 140)) < 26 && abs(x - CX) < 90) navPush(appScr[0], TR_ZOOM_IN, x, y);
-      return;
-    }
-    if (dy < -50 || vy < -500) navPop();
-  }
-};
-
-// Gear-style curved list with momentum scrolling
+// ---------------- curved list ----------------
 class ListScreen : public Screen {
  public:
   float scroll = 0, vel = 0, scroll0 = 0;
   bool dragging = false, anim = false;
   uint32_t lastT = 0;
-  const int SPACING = 74;
+  const int SP = 70;
   virtual int count() = 0;
   virtual String title(int i) = 0;
   virtual String sub(int i) { return ""; }
   virtual void activate(int i, int x, int y) {}
   virtual const char *header() { return ""; }
+  virtual void drawItem(int i, float y, float k, bool focus) {
+    String t = title(i), s = sub(i);
+    if (focus) {
+      if (s.length()) {
+        textC(t.c_str(), (int)y + 2, F_TITLE, C_TEXT);
+        textC(s.c_str(), (int)y + 28, F_SMALL, C_ACCENT);
+      } else {
+        textC(t.c_str(), (int)y + 9, F_TITLE, C_TEXT);
+      }
+    } else {
+      uint16_t c = fadeTo(C_DIM, k);
+      if (s.length()) {
+        textC(t.c_str(), (int)y, F_BODY, c);
+        textC(s.c_str(), (int)y + 20, F_SMALL, fadeTo(RGB565(85, 85, 85), k));
+      } else {
+        textC(t.c_str(), (int)y + 7, F_BODY, c);
+      }
+    }
+  }
   void enter() {
     scroll = 0;
     vel = 0;
     anim = dragging = false;
   }
-  float maxScroll() { return (float)Px::imax(0, (count() - 1) * SPACING); }
+  float maxScroll() { return (float)Px::imax(0, (count() - 1) * SP); }
+  void invalList() { inval(CX - 222, 14, CX + 222, H - 14); }
   void draw() {
-    if (!useCache(CA_LIST, 1)) {
-      paintDim();
-      glass(CX, CY, 168, 33, 33, 0, 0);
-      storeCache(CA_LIST, 1);
-    }
     int n = count();
     for (int i = 0; i < n; i++) {
-      float y = CY + i * SPACING - scroll;
-      float dist = fabsf(y - CY);
-      if (dist > 245) continue;
-      float k = dist / 230.0f;
-      int fade = (int)(Px::clampf(1 - k * k, 0, 1) * 32);
-      String s = sub(i), t = title(i);
-      if (s.length()) {
-        textC(t.c_str(), (int)y - 1, F_BODY, Px::mix(C_TEXT, 0, fade));
-        textC(s.c_str(), (int)y + 19, F_SMALL, Px::mix(C_ACCENT, 0, fade));
-      } else {
-        textC(t.c_str(), (int)y + 7, F_BODY, Px::mix(C_TEXT, 0, fade));
-      }
+      float y = CY + i * SP - scroll, dist = fabsf(y - CY);
+      if (dist > 240) continue;
+      float k = dist / 232.0f;
+      drawItem(i, y, Px::clampf(1 - k * k, 0, 1), dist < SP / 2);
     }
     const char *hd = header();
-    if (hd[0] && scroll < 60) textC(hd, 56, F_SMALL, Px::mix(C_DIM, 0, (int)((1 - scroll / 60) * 32)));
+    if (hd[0] && scroll < 60) textC(hd, 52, F_SMALL, fadeTo(C_DIM, 1 - scroll / 60));
     float mx = maxScroll();
     if (mx > 0) {
-      arcAA(CX, CY, 222, 3, 62, 118, 0xFFFF, 6);
-      float a = 62 + Px::clampf(scroll / mx, 0, 1) * 44;
-      arcAA(CX, CY, 222, 4, a, a + 12, C_DIM, 32);
+      arcAA(CX, CY, 224, 2.5f, 64, 116, C_FAINT, 32);
+      float a = 64 + Px::clampf(scroll / mx, 0, 1) * 40;
+      arcAA(CX, CY, 224, 3.5f, a, a + 12, C_ACCENT, 32);
     }
   }
   void onDown(int x, int y) {
@@ -2440,19 +1874,19 @@ class ListScreen : public Screen {
     scroll0 = scroll;
   }
   void onDrag(int x, int y, int dx, int dy) {
-    if (abs(dx) > abs(dy) * 1.4f && abs(dx) > 40) return;  // horizontal: probably a back swipe
+    if (abs(dx) > abs(dy) * 1.4f && abs(dx) > 40) return;  // horizontal: a back swipe
     float s = scroll0 - dy, mx = maxScroll();
     if (s < 0) s *= 0.35f;
     else if (s > mx) s = mx + (s - mx) * 0.35f;
     scroll = s;
-    dirty = true;
+    invalList();
   }
   void onUp(int x, int y, int dx, int dy, float vx, float vy, bool tap) {
     dragging = false;
     lastT = millis();
     if (tap) {
-      int idx = (int)lroundf((y - CY + scroll) / SPACING);
-      if (idx >= 0 && idx < count() && fabsf(CY + idx * SPACING - scroll - y) < 36) activate(idx, x, y);
+      int idx = (int)lroundf((y - CY + scroll) / SP);
+      if (idx >= 0 && idx < count() && fabsf(CY + idx * SP - scroll - y) < 36) activate(idx, x, y);
       return;
     }
     if (trySwipeBack(dx, dy)) return;
@@ -2463,26 +1897,139 @@ class ListScreen : public Screen {
     if (dragging || !anim) { lastT = now; return false; }
     float dt = Px::clampf((int32_t)(now - lastT) / 1000.0f, 0, 0.05f);
     lastT = now;
-    float mx = maxScroll();
+    float mx = maxScroll(), tgt;
     if (scroll < 0 || scroll > mx) {
-      float tgt = scroll < 0 ? 0 : mx;
-      scroll += (tgt - scroll) * fminf(1, dt * 14);
+      tgt = scroll < 0 ? 0 : mx;
       vel = 0;
-      if (fabsf(tgt - scroll) < 0.5f) { scroll = tgt; anim = false; }
-      return true;
-    }
-    if (fabsf(vel) > 60) {
+    } else if (fabsf(vel) > 60) {
       scroll += vel * dt;
       vel *= powf(0.05f, dt);
-      return true;
+      invalList();
+      return false;
+    } else {
+      tgt = Px::clampf(roundf(scroll / SP) * SP, 0, mx);
     }
-    float tgt = Px::clampf(roundf(scroll / SPACING) * SPACING, 0, mx);
     scroll += (tgt - scroll) * fminf(1, dt * 14);
     if (fabsf(tgt - scroll) < 0.5f) { scroll = tgt; anim = false; }
-    return true;
+    invalList();
+    return false;
   }
 };
 
+class AppsScreen : public ListScreen {
+ public:
+  const char *name() { return "apps"; }
+  int count() { return NAPPS; }
+  String title(int i) { return APPS[i].name; }
+  void drawItem(int i, float y, float k, bool focus) {
+    float ix = CX - 100;
+    if (focus) {
+      fillCircleAA(ix, y, 24, C_ACCENT, 32);
+      drawGlyph(i, ix, y, 0.62f, 0, C_ACCENT);
+      textAt(APPS[i].name, (int)ix + 40, (int)y + 9, F_TITLE, C_TEXT, 0);
+    } else {
+      uint16_t c = fadeTo(C_DIM, k);
+      ringAA(ix, y, 17, 2, fadeTo(RGB565(70, 70, 70), k), 32);
+      drawGlyph(i, ix, y, 0.42f, c, 0);
+      textAt(APPS[i].name, (int)ix + 32, (int)y + 7, F_BODY, c, 0);
+    }
+  }
+  void activate(int i, int x, int y) { navPush(appScr[i], TR_ZOOM_IN); }
+};
+
+// ---------------- quick panel ----------------
+class QuickScreen : public Screen {
+ public:
+  bool sliding = false;
+  const char *name() { return "quick"; }
+  float tx(int i) { return CX - 135 + i * 90; }
+  bool isOn(int i) { return i == 0 ? cfg.wifi : i == 1 ? cfg.saver : i == 2 ? cfg.aod : false; }
+  void glyph(int i, float cx, float cy, uint16_t col) {
+    if (i == 0) drawWifiIcon(cx, cy + 8, col);
+    else if (i == 1) {
+      rrectStrokeAA(cx, cy + 2, 8, 13, 2.5f, 2, col, 32);
+      rrectAA(cx, cy - 13, 3.5f, 1.5f, 1, col, 32);
+      drawBolt(cx, cy + 2, 0.9f, col);
+    } else if (i == 2) {
+      ringAA(cx, cy, 13, 2.4f, col, 32);
+      lineAA(cx, cy, cx, cy - 8, 2.4f, col, 32);
+      lineAA(cx, cy, cx + 6, cy + 2, 2.4f, col, 32);
+    } else {
+      drawGlyph(5, cx, cy + 2, 0.62f, col, 0);
+    }
+  }
+  float bf() { return (cfg.bright - 10) / 245.0f; }
+  void draw() {
+    struct tm t;
+    char buf[40];
+    if (getNow(t)) strftime(buf, sizeof(buf), "%H:%M", &t);
+    else strcpy(buf, "--:--");
+    textC(buf, CY - 110, F_TITLE, C_TEXT);
+    if (bat.pct >= 0) snprintf(buf, sizeof(buf), bat.charging ? "%d%%, заряджається" : "%d%%", bat.pct);
+    else strcpy(buf, "живлення USB");
+    textC(buf, CY - 82, F_SMALL, C_DIM);
+    static const char *L[4] = {"Wi-Fi", "Еко", "AOD", "Світло"};
+    for (int i = 0; i < 4; i++) {
+      bool on = isOn(i);
+      if (on) fillCircleAA(tx(i), CY - 20, 30, C_ACCENT, 32);
+      else ringAA(tx(i), CY - 20, 30, 2, RGB565(70, 70, 70), 32);
+      glyph(i, tx(i), CY - 20, on ? 0 : C_DIM);
+      textAt(L[i], tx(i), CY + 30, F_SMALL, on ? C_TEXT : C_DIM, 1);
+    }
+    drawGlyph(0, CX - 70, CY + 76, 0.36f, C_DIM, 0);
+    textAt("Налаштування", CX - 54, CY + 82, F_SMALL, C_DIM, 0);
+    float a1 = 140 + bf() * 80;
+    arcAA(CX, CY, 210, 6, 140, 220, C_FAINT, 32);
+    arcAA(CX, CY, 210, 6, 140, a1 + 0.01f, C_ACCENT, 32);
+    float r = a1 * DEG_TO_RAD;
+    fillCircleAA(CX + sinf(r) * 210, CY - cosf(r) * 210, 9, C_TEXT, 32);
+    textC("яскравість", CY + 160, F_SMALL, RGB565(90, 90, 90));
+  }
+  bool onSlider(int x, int y) { return hypotf(x - CX, y - CY) > 150 && y > CY + 90; }
+  void setFromXY(int x, int y) {
+    float ang = atan2f(x - CX, -(y - CY)) * RAD_TO_DEG;
+    if (ang < 0) ang += 360;
+    float f = Px::clampf((ang - 140) / 80.0f, 0, 1);
+    f = 1 - f;  // left end (220 deg) is the dark end
+    int v = 10 + (int)(f * 245);
+    if (v != cfg.bright) {
+      cfg.bright = v;
+      inval(CX - 175, CY + 120, CX + 175, H);
+    }
+  }
+  void onDown(int x, int y) {
+    sliding = onSlider(x, y);
+    if (sliding) setFromXY(x, y);
+  }
+  void onDrag(int x, int y, int dx, int dy) {
+    if (sliding) setFromXY(x, y);
+  }
+  void onUp(int x, int y, int dx, int dy, float vx, float vy, bool tap) {
+    if (sliding) {
+      sliding = false;
+      saveCfg();
+      return;
+    }
+    if (tap) {
+      for (int i = 0; i < 4; i++)
+        if (hypotf(x - tx(i), y - (CY - 20)) < 40) {
+          if (i == 0) { cfg.wifi = !cfg.wifi; wifiApplyReq = true; }
+          else if (i == 1) { cfg.saver = !cfg.saver; wifiApplyReq = true; }
+          else if (i == 2) cfg.aod = !cfg.aod;
+          else { navPush(appScr[5], TR_ZOOM_IN); return; }
+          saveCfg();
+          invalCircle(tx(i), CY - 20, 34);
+          inval((int)tx(i) - 40, CY + 14, (int)tx(i) + 40, CY + 36);
+          return;
+        }
+      if (abs(y - (CY + 76)) < 24 && abs(x - CX) < 110) navPush(appScr[0], TR_ZOOM_IN);
+      return;
+    }
+    if (dy < -50 || vy < -500) navPop();
+  }
+};
+
+// ---------------- arc value picker ----------------
 class PickerScreen : public Screen {
  public:
   const char *ttl = "", *unit = "";
@@ -2496,23 +2043,18 @@ class PickerScreen : public Screen {
   }
   float frac() { return (val - vmin) / (float)(vmax - vmin); }
   void draw() {
-    if (!useCache(CA_PICKER, 1)) {
-      paintDim();
-      arcAA(CX, CY, 196, 26, 210, 510, 0xFFFF, 4);
-      glass(CX, CY + 105, 62, 23, 23, 0, 0);
-      storeCache(CA_PICKER, 1);
-    }
     float a1 = 210 + frac() * 300;
-    arcAA(CX, CY, 196, 26, 210, a1 + 0.01f, C_ACCENT, 32);
+    arcAA(CX, CY, 198, 6, 210, 510, C_FAINT, 32);
+    arcAA(CX, CY, 198, 6, 210, a1 + 0.01f, C_ACCENT, 32);
     float ra = a1 * DEG_TO_RAD;
-    fillCircleAA(CX + sinf(ra) * 196, CY - cosf(ra) * 196, 15, 0xFFFF, 32);
+    fillCircleAA(CX + sinf(ra) * 198, CY - cosf(ra) * 198, 11, C_TEXT, 32);
     textC(ttl, CY - 70, F_BODY, C_DIM);
     char b[12];
     snprintf(b, sizeof(b), "%d", val);
     int w1 = textW(b, F_NUM), w2 = textW(unit, F_BODY), x = CX - (w1 + 6 + w2) / 2;
     textAt(b, x, CY + 25, F_NUM, C_TEXT, 0);
     textAt(unit, x + w1 + 6, CY + 25, F_BODY, C_DIM, 0);
-    textC("Готово", CY + 112, F_BODY, C_TEXT);
+    textC("Готово", CY + 112, F_BODY, C_ACCENT);
   }
   void setFromXY(int x, int y) {
     float ang = atan2f(x - CX, -(y - CY)) * RAD_TO_DEG;
@@ -2524,7 +2066,7 @@ class PickerScreen : public Screen {
     if (v != val) {
       val = v;
       if (cb) cb(val);
-      dirty = true;
+      invalAll();
     }
   }
   void onDown(int x, int y) {
@@ -2541,16 +2083,13 @@ class PickerScreen : public Screen {
   }
 };
 
-String onOff(bool v) { return v ? "увімкнено" : "вимкнено"; }
-void setBrightPct(int v) { cfg.bright = Px::imax(10, v * 255 / 100); }
-
 class SettingsScreen : public ListScreen {
  public:
   const char *name() { return "settings"; }
   const char *header() { return "Налаштування"; }
   int count() { return 12; }
   String title(int i) {
-    static const char *T[12] = {"Яскравість", "Вимкнення екрана", "Завжди на екрані", "Циферблат", "Шпалери", "Wi-Fi",
+    static const char *T[12] = {"Яскравість", "Вимкнення екрана", "Завжди на екрані", "Циферблат", "Колір", "Wi-Fi",
                                 "Налаштувати Wi-Fi", "Економія енергії", "Анімації", "Автоповорот", "Про пристрій", "Перезавантажити"};
     return T[i];
   }
@@ -2560,7 +2099,7 @@ class SettingsScreen : public ListScreen {
       case 1: return cfg.timeout < 60 ? String(cfg.timeout) + " с" : String(cfg.timeout / 60) + " хв";
       case 2: return onOff(cfg.aod);
       case 3: return cfg.face ? "аналоговий" : "цифровий";
-      case 4: return WALL_NAMES[cfg.wallId];
+      case 4: return ACC_NAMES[cfg.accent % NACC];
       case 5: return !cfg.wifi ? String("вимкнено") : (WiFi.status() == WL_CONNECTED ? WiFi.SSID() : String("немає з'єднання"));
       case 6: return "через телефон";
       case 7: return cfg.saver ? "Wi-Fi спить з екраном" : "вимкнено";
@@ -2574,7 +2113,7 @@ class SettingsScreen : public ListScreen {
     switch (i) {
       case 0:
         ((PickerScreen *)scrPicker)->configure("Яскравість", "%", 4, 100, cfg.bright * 100 / 255, setBrightPct);
-        navPush(scrPicker, TR_ZOOM_IN, x, y);
+        navPush(scrPicker, TR_ZOOM_IN);
         return;
       case 1: {
         static const uint16_t T[5] = {10, 15, 30, 60, 300};
@@ -2585,26 +2124,23 @@ class SettingsScreen : public ListScreen {
       }
       case 2: cfg.aod = !cfg.aod; break;
       case 3: cfg.face ^= 1; break;
-      case 4:
-        cfg.wallId = (cfg.wallId + 1) % 4;
-        makeWallpaper(cfg.wallId);
-        break;
-      case 5: cfg.wifi = !cfg.wifi; applyWifi(); break;
-      case 6: navPush(scrWifi, TR_SLIDE_L, x, y); return;
-      case 7: cfg.saver = !cfg.saver; break;
+      case 4: cfg.accent = (cfg.accent + 1) % NACC; break;
+      case 5: cfg.wifi = !cfg.wifi; wifiApplyReq = true; break;
+      case 6: navPush(scrWifi, TR_SLIDE_L); return;
+      case 7: cfg.saver = !cfg.saver; wifiApplyReq = true; break;
       case 8: cfg.anim = !cfg.anim; break;
       case 9:
         cfg.autorot = !cfg.autorot;
         if (!cfg.autorot) dispAng = 0;
         break;
-      case 10: navPush(scrAbout, TR_SLIDE_L, x, y); return;
+      case 10: navPush(scrAbout, TR_SLIDE_L); return;
       case 11:
         showScreen("Перезапуск", "", C_ACCENT);
         delay(300);
         ESP.restart();
     }
     saveCfg();
-    dirty = true;
+    invalAll();
   }
 };
 
@@ -2615,6 +2151,7 @@ String sdCardInfo() {
   return String(kind) + " " + String((double)SD_MMC.cardSize() / 1073741824.0, 1) + " ГБ";
 }
 
+
 class AboutScreen : public ListScreen {
  public:
   uint32_t lastRefresh = 0;
@@ -2622,11 +2159,11 @@ class AboutScreen : public ListScreen {
   const char *header() { return "Про пристрій"; }
   int count() { return 10; }
   String title(int i) {
-    static const char *T[10] = {"Версія", "Оновлення", "IP-адреса", "Wi-Fi", "Батарея", "Карта пам'яті", "Вільна пам'ять", "Час роботи", "Екран", "Назва"};
+    static const char *T[10] = {"Версія", "Оновлення", "IP-адреса", "Wi-Fi", "Батарея", "Карта пам'яті", "Пам'ять", "Час роботи", "Екран", "Назва"};
     return T[i];
   }
   String sub(int i) {
-    char b[48];
+    char b[56];
     switch (i) {
       case 0: return FW_VERSION;
       case 1: return updMsg;
@@ -2649,7 +2186,7 @@ class AboutScreen : public ListScreen {
         return b;
       }
       case 8:
-        snprintf(b, sizeof(b), "%u fps, кадр %u мс", (unsigned)fps, (unsigned)(flushUs / 1000));
+        snprintf(b, sizeof(b), "%u к/с, найдовший кадр %u мс", (unsigned)fps, (unsigned)(worstShown / 1000));
         return b;
       default: return devId;
     }
@@ -2658,17 +2195,16 @@ class AboutScreen : public ListScreen {
     if (i == 1) {
       updNow = true;
       updMsg = "перевіряю...";
-      dirty = true;
+      invalList();
     }
   }
   bool tick(uint32_t now) {
-    bool r = ListScreen::tick(now);
-    if (now - lastRefresh > 1000) {
+    ListScreen::tick(now);
+    if (now - lastRefresh > 2000) {
       lastRefresh = now;
-      pmuRead();
-      r = true;
+      invalList();
     }
-    return r;
+    return false;
   }
 };
 
@@ -2681,11 +2217,11 @@ class MsgsScreen : public ListScreen {
     if (!msgCount) return "Немає повідомлень";
     String t = msgs[i].text;
     t.replace("\n", " ");
-    if (utf8Len(t) > 20) {
+    if (utf8Len(t) > 18) {
       int n = 0;
       size_t k = 0;
       for (; k < t.length(); k++)
-        if ((t[k] & 0xC0) != 0x80 && ++n > 19) break;
+        if ((t[k] & 0xC0) != 0x80 && ++n > 17) break;
       t = t.substring(0, k) + "...";
     }
     return t;
@@ -2706,12 +2242,8 @@ class MsgViewScreen : public Screen {
  public:
   int idx = 0;
   const char *name() { return "message"; }
+  void enter() { unread = 0; }
   void draw() {
-    if (!useCache(CA_MSG, 1)) {
-      paintWall();
-      glass(CX, CY, 196, 196, 196, 0, 0);
-      storeCache(CA_MSG, 1);
-    }
     if (idx >= msgCount) {
       textC("Немає повідомлень", CY, F_BODY, C_DIM);
       return;
@@ -2732,7 +2264,7 @@ class MsgViewScreen : public Screen {
 void MsgsScreen::activate(int i, int x, int y) {
   if (!msgCount) return;
   ((MsgViewScreen *)scrMsgView)->idx = i;
-  navPush(scrMsgView, TR_ZOOM_IN, x, y);
+  navPush(scrMsgView, TR_ZOOM_IN);
 }
 
 void addMessage(const String &text, const String &from) {
@@ -2741,70 +2273,87 @@ void addMessage(const String &text, const String &from) {
   msgs[0].from = from;
   msgs[0].at = time(nullptr);
   if (msgCount < 10) msgCount++;
+  unread++;
   wakeScreen();
   ((MsgViewScreen *)scrMsgView)->idx = 0;
-  if (top() == scrMsgView) dirty = true;
-  else navPush(scrMsgView, TR_ZOOM_IN, CX, 60);
+  if (top() == scrMsgView) {
+    unread = 0;
+    invalAll();
+  } else {
+    navPush(scrMsgView, TR_ZOOM_IN);
+  }
+}
+
+// ---------------- stopwatch ----------------
+void playPause(float cx, float cy, bool running, uint16_t col) {
+  if (running) {
+    rrectAA(cx - 6, cy, 3, 10, 1.5f, col, 32);
+    rrectAA(cx + 6, cy, 3, 10, 1.5f, col, 32);
+  } else {
+    lineAA(cx - 5, cy - 10, cx - 5, cy + 10, 3, col, 32);
+    lineAA(cx - 5, cy - 10, cx + 10, cy, 3, col, 32);
+    lineAA(cx - 5, cy + 10, cx + 10, cy, 3, col, 32);
+    fillCircleAA(cx - 1, cy, 5, col, 32);
+  }
 }
 
 class StopwatchScreen : public Screen {
  public:
   bool running = false;
   uint32_t t0 = 0, acc = 0, lastDraw = 0;
+  float shownA = 0;
   const char *name() { return "stopwatch"; }
   uint32_t elapsed() { return acc + (running ? millis() - t0 : 0); }
   bool keepAwake() { return running; }
+  float arcA() { return (elapsed() % 60000) * 0.006f; }
   void draw() {
-    if (!useCache(CA_SW, 1)) {
-      paintDim();
-      for (int i = 0; i < 60; i++) {
-        float a = i * 6 * DEG_TO_RAD;
-        fillCircleAA(CX + sinf(a) * 206, CY - cosf(a) * 206, i % 5 ? 1.4f : 2.6f, C_FAINT, 32);
-      }
-      glass(CX - 64, CY + 128, 34, 34, 34, 0, 0);
-      glass(CX + 64, CY + 128, 34, 34, 34, C_ACCENT, 10);
-      storeCache(CA_SW, 1);
+    for (int i = 0; i < 60; i++) {
+      float a = i * 6 * DEG_TO_RAD;
+      fillCircleAA(CX + sinf(a) * 210, CY - cosf(a) * 210, i % 5 ? 1.2f : 2, i % 5 ? C_FAINT : RGB565(90, 90, 90), 32);
     }
     uint32_t e = elapsed();
-    if (e) arcAA(CX, CY, 206, 6, 0, fmaxf((e % 60000) * 0.006f, 0.5f), C_ACCENT, 32);
+    shownA = arcA();
+    if (e) arcAA(CX, CY, 210, 4, 0, fmaxf(shownA, 0.5f), C_ACCENT, 32);
     char b[16];
     snprintf(b, sizeof(b), "%02u:%02u", (unsigned)(e / 60000), (unsigned)(e / 1000 % 60));
     textC(b, CY + 10, F_NUM, C_TEXT);
     snprintf(b, sizeof(b), "%02u", (unsigned)(e / 10 % 100));
     textC(b, CY + 56, F_NUM2, C_DIM);
-    rrectAA(CX - 64, CY + 128, 9, 9, 2, C_TEXT, 32);
-    if (running) {
-      rrectAA(CX + 57, CY + 128, 3.5f, 11, 1.5f, 0xFFFF, 32);
-      rrectAA(CX + 71, CY + 128, 3.5f, 11, 1.5f, 0xFFFF, 32);
-    } else {
-      gfx->fillTriangle(CX + 57, CY + 115, CX + 57, CY + 141, CX + 78, CY + 128, 0xFFFF);
-    }
     textC("Секундомір", CY - 70, F_SMALL, C_DIM);
+    ringAA(CX - 64, CY + 126, 30, 2, RGB565(70, 70, 70), 32);
+    rrectAA(CX - 64, CY + 126, 8, 8, 2, C_DIM, 32);
+    fillCircleAA(CX + 64, CY + 126, 30, C_ACCENT, 32);
+    playPause(CX + 64, CY + 126, running, 0);
   }
   bool tick(uint32_t now) {
-    if (running && now - lastDraw >= 50) {
+    if (running && now - lastDraw >= 40) {
       lastDraw = now;
-      return true;
+      inval(CX - 120, CY - 46, CX + 120, CY + 62);
+      float a = arcA();
+      invalArc(210, 6, shownA, a);
     }
     return false;
   }
   void onUp(int x, int y, int dx, int dy, float vx, float vy, bool tap) {
     if (!tap) { trySwipeBack(dx, dy); return; }
-    if (hypotf(x - (CX - 64), y - (CY + 128)) < 44) {
+    if (hypotf(x - (CX - 64), y - (CY + 126)) < 44) {
       running = false;
       acc = 0;
-    } else if (hypotf(x - (CX + 64), y - (CY + 128)) < 44 || hypotf(x - CX, y - CY) < 110) {
+    } else if (hypotf(x - (CX + 64), y - (CY + 126)) < 44 || hypotf(x - CX, y - CY) < 110) {
       if (running) { acc += millis() - t0; running = false; }
       else { t0 = millis(); running = true; }
     }
-    dirty = true;
+    invalAll();
   }
 };
 
+// ---------------- timer ----------------
 class TimerScreen : public Screen {
  public:
   bool dragging = false;
   uint32_t lastDraw = 0;
+  float shownA = 0;
+  bool flashOn = false;
   const char *name() { return "timer"; }
   bool keepAwake() { return tmr.done; }
   bool setting() { return !tmr.running && tmr.remain == 0; }
@@ -2812,47 +2361,46 @@ class TimerScreen : public Screen {
     if (tmr.running) return (int32_t)(tmr.endAt - millis()) > 0 ? tmr.endAt - millis() : 0;
     return tmr.remain ? tmr.remain : (uint32_t)tmr.setMin * 60000;
   }
+  float arcA() {
+    if (setting()) return tmr.setMin * 6.0f;
+    return fmaxf(0.5f, remaining() / (tmr.setMin * 60000.0f) * 360);
+  }
   void draw() {
     if (tmr.done) {
-      bool ph = (millis() / 400) % 2;
-      gfx->fillScreen(ph ? C_ACCENT : 0);
-      textC("Час!", CY + 12, F_TITLE, ph ? 0 : C_ACCENT);
-      textC("торкнись, щоб зупинити", CY + 52, F_SMALL, ph ? 0 : C_DIM);
+      if (flashOn) fillRectC(0, 0, W, H, C_ACCENT);
+      textC("Час!", CY + 12, F_TITLE, flashOn ? 0 : C_ACCENT);
+      textC("торкнись, щоб зупинити", CY + 52, F_SMALL, flashOn ? 0 : C_DIM);
       return;
-    }
-    if (!useCache(CA_TIMER, 1)) {
-      paintDim();
-      ringAA(CX, CY, 200, 18, 0xFFFF, 4);
-      glass(CX, CY + 122, 32, 32, 32, C_ACCENT, 10);
-      storeCache(CA_TIMER, 1);
     }
     char b[16];
     uint32_t rem = remaining();
+    shownA = arcA();
+    arcAA(CX, CY, 204, 6, 0, 360, C_FAINT, 32);
+    arcAA(CX, CY, 204, 6, 0, shownA, C_ACCENT, 32);
     if (setting()) {
-      float a = tmr.setMin * 6.0f;
-      arcAA(CX, CY, 200, 18, 0, a, C_ACCENT, 32);
-      fillCircleAA(CX + sinf(a * DEG_TO_RAD) * 200, CY - cosf(a * DEG_TO_RAD) * 200, 13, 0xFFFF, 32);
+      float r = shownA * DEG_TO_RAD;
+      fillCircleAA(CX + sinf(r) * 204, CY - cosf(r) * 204, 11, C_TEXT, 32);
       textC("крути коло", CY - 62, F_SMALL, C_DIM);
     } else {
-      float total = tmr.setMin * 60000.0f;
-      arcAA(CX, CY, 200, 18, 0, fmaxf(0.5f, rem / total * 360), C_ACCENT, 32);
       textC(tmr.running ? "залишилось" : "пауза, утримуй щоб скинути", CY - 62, F_SMALL, C_DIM);
     }
     uint32_t s = (rem + 999) / 1000;
     snprintf(b, sizeof(b), "%02u:%02u", (unsigned)(s / 60), (unsigned)(s % 60));
     textC(b, CY + 22, F_NUM, C_TEXT);
-    if (tmr.running) {
-      rrectAA(CX - 7, CY + 122, 3.5f, 11, 1.5f, 0xFFFF, 32);
-      rrectAA(CX + 7, CY + 122, 3.5f, 11, 1.5f, 0xFFFF, 32);
-    } else {
-      gfx->fillTriangle(CX - 7, CY + 109, CX - 7, CY + 135, CX + 14, CY + 122, 0xFFFF);
-    }
+    fillCircleAA(CX, CY + 122, 30, C_ACCENT, 32);
+    playPause(CX, CY + 122, tmr.running, 0);
   }
   bool tick(uint32_t now) {
-    uint32_t period = tmr.done ? 400 : (tmr.running ? 250 : 0);
-    if (period && now - lastDraw >= period) {
+    if (tmr.done) {
+      bool ph = (now / 400) % 2;
+      if (ph != flashOn) { flashOn = ph; invalAll(); }
+      return false;
+    }
+    if (tmr.running && now - lastDraw >= 200) {
       lastDraw = now;
-      return true;
+      inval(CX - 120, CY - 30, CX + 120, CY + 30);
+      float a = arcA();
+      invalArc(204, 7, a, shownA);
     }
     return false;
   }
@@ -2860,7 +2408,7 @@ class TimerScreen : public Screen {
     float ang = atan2f(x - CX, -(y - CY)) * RAD_TO_DEG;
     if (ang < 0) ang += 360;
     int m = Px::imax(1, Px::imin(60, (int)lroundf(ang / 6)));
-    if (m != tmr.setMin) { tmr.setMin = m; dirty = true; }
+    if (m != tmr.setMin) { tmr.setMin = m; invalAll(); }
   }
   void onDown(int x, int y) {
     dragging = setting() && !tmr.done && hypotf(x - CX, y - CY) > 120;
@@ -2871,7 +2419,7 @@ class TimerScreen : public Screen {
   }
   void onUp(int x, int y, int dx, int dy, float vx, float vy, bool tap) {
     if (dragging) { dragging = false; return; }
-    if (tmr.done) { tmr.done = false; dirty = true; return; }
+    if (tmr.done) { tmr.done = false; invalAll(); return; }
     if (!tap) { trySwipeBack(dx, dy); return; }
     if (hypotf(x - CX, y - (CY + 122)) < 44 || hypotf(x - CX, y - CY) < 110) {
       if (tmr.running) {
@@ -2883,23 +2431,24 @@ class TimerScreen : public Screen {
         tmr.running = true;
         tmr.remain = 0;
       }
-      dirty = true;
+      invalAll();
     }
   }
   void onLong(int x, int y) {
     tmr.running = tmr.done = false;
     tmr.remain = 0;
-    dirty = true;
+    invalAll();
   }
 };
 
+// ---------------- level ----------------
 class LevelScreen : public Screen {
  public:
-  float fx = 0, fy = 0;
+  float fx = 0, fy = 0, bxs = CX, bys = CY;
   uint32_t last = 0;
   const char *name() { return "level"; }
-  bool lockOrient() { return true; }
   bool keepAwake() { return true; }
+  bool lockOrient() { return true; }
   void enter() {
     fx = fy = 0;
     loadTilt();
@@ -2912,25 +2461,27 @@ class LevelScreen : public Screen {
     float tx = ax * uRx + ay * uRy, ty = ax * uDx + ay * uDy;
     fx += (tx - fx) * 0.25f;
     fy += (ty - fy) * 0.25f;
-    return true;
-  }
-  void draw() {
-    if (!useCache(CA_LEVEL, 1)) {
-      gfx->fillScreen(0);
-      ringAA(CX, CY, 70, 2, C_FAINT, 32);
-      ringAA(CX, CY, 140, 2, C_FAINT, 32);
-      ringAA(CX, CY, 205, 2, C_FAINT, 32);
-      lineAA(CX - 205, CY, CX + 205, CY, 1.5f, C_FAINT, 32);
-      lineAA(CX, CY - 205, CX, CY + 205, 1.5f, C_FAINT, 32);
-      storeCache(CA_LEVEL, 1);
-    }
     float px = -fx * 260, py = -fy * 260, m = hypotf(px, py);
     if (m > 175) { px *= 175 / m; py *= 175 / m; }
+    if (fabsf(CX + px - bxs) > 0.4f || fabsf(CY + py - bys) > 0.4f) {
+      invalCircle(bxs, bys, 34);
+      bxs = CX + px;
+      bys = CY + py;
+      invalCircle(bxs, bys, 34);
+      inval(CX - 70, CY + 160, CX + 70, CY + 196);
+    }
+    return false;
+  }
+  void draw() {
+    ringAA(CX, CY, 70, 1.5f, C_FAINT, 32);
+    ringAA(CX, CY, 140, 1.5f, C_FAINT, 32);
+    ringAA(CX, CY, 205, 1.5f, C_FAINT, 32);
+    lineAA(CX - 205, CY, CX + 205, CY, 1.2f, C_FAINT, 32);
+    lineAA(CX, CY - 205, CX, CY + 205, 1.2f, C_FAINT, 32);
     float ang = asinf(Px::clampf(hypotf(fx, fy), 0, 1)) * RAD_TO_DEG;
     uint16_t col = ang < 1.0f ? C_GOOD : C_ACCENT;
-    fillCircleAA(CX + px, CY + py, 32, col, 16);
-    ringAA(CX + px, CY + py, 32, 2.5f, col, 32);
-    fillCircleAA(CX + px - 10, CY + py - 12, 8, 0xFFFF, 10);
+    ringAA(bxs, bys, 30, 3, col, 32);
+    fillCircleAA(bxs, bys, 4, col, 32);
     char b[16];
     snprintf(b, sizeof(b), "%.1f", ang);
     textC(b, CY + 190, F_NUM2, col);
@@ -2945,11 +2496,11 @@ class LightScreen : public Screen {
   int brightOverride() { return 255; }
   void draw() {
     static const uint16_t C[3] = {0xFFFF, RGB565(255, 196, 120), RGB565(255, 40, 30)};
-    gfx->fillScreen(C[idx]);
+    fillRectC(0, 0, W, H, C[idx]);
     textC("торкнись: колір", CY + 185, F_SMALL, RGB565(110, 110, 110));
   }
   void onUp(int x, int y, int dx, int dy, float vx, float vy, bool tap) {
-    if (tap) { idx = (idx + 1) % 3; dirty = true; }
+    if (tap) { idx = (idx + 1) % 3; invalAll(); }
     else trySwipeBack(dx, dy);
   }
 };
@@ -2957,15 +2508,15 @@ class LightScreen : public Screen {
 class MazeScreen : public Screen {
  public:
   const char *name() { return "maze"; }
-  bool lockOrient() { return true; }
-  bool animated() { return false; }
+  bool direct() { return true; }
   bool keepAwake() { return true; }
   bool handlesBoot() { return true; }
-  void enter() { mazeEnter(); }
-  void draw() {
-    if (mazeAbort) gfx->fillScreen(0);
-    drawnX = -1;
+  bool lockOrient() { return true; }
+  void enter() {
+    dispAng = 0;
+    mazeEnter();
   }
+  void leave() { invalAll(); }
   bool tick(uint32_t now) {
     if (mazeAbort) {
       mazeAbort = false;
@@ -2980,15 +2531,20 @@ class MazeScreen : public Screen {
 class WifiScreen : public Screen {
  public:
   uint32_t last = 0;
+  int lastState = -1;
   const char *name() { return "wifi"; }
-  void enter() { startPortal(); }
-  void leave() { stopPortal(); }
+  void enter() { portalReq = true; lastState = -1; }
+  void leave() { portalStopReq = true; }
+  int state() { return portalActive ? 1 : (WiFi.status() == WL_CONNECTED ? 2 : 0); }
   bool tick(uint32_t now) {
-    if (now - last > 1000) { last = now; return true; }
+    if (now - last > 500) {
+      last = now;
+      int s = state();
+      if (s != lastState) { lastState = s; return true; }
+    }
     return false;
   }
   void draw() {
-    paintDim();
     textC("Wi-Fi", CY - 118, F_TITLE, C_TEXT);
     if (!portalActive && WiFi.status() == WL_CONNECTED) {
       textC("Підключено", CY - 30, F_BODY, C_GOOD);
@@ -2996,18 +2552,82 @@ class WifiScreen : public Screen {
       textC(WiFi.localIP().toString().c_str(), CY + 30, F_SMALL, C_DIM);
       return;
     }
-    textC("На телефоні підключись", CY - 62, F_BODY, C_TEXT);
-    textC("до мережі", CY - 36, F_BODY, C_TEXT);
-    glass(CX, CY + 2, textW(apName.c_str(), F_BODY) / 2 + 22, 22, 22, C_ACCENT, 8);
-    textC(apName.c_str(), CY + 9, F_BODY, C_ACCENT);
-    textC("і вибери свій Wi-Fi", CY + 54, F_BODY, C_TEXT);
-    textC("торкнись, щоб вийти", CY + 120, F_SMALL, C_DIM);
+    textC("На телефоні підключись", CY - 62, F_BODY, C_DIM);
+    textC("до мережі", CY - 36, F_BODY, C_DIM);
+    textC(apName.c_str(), CY + 4, F_TITLE, C_ACCENT);
+    textC("і вибери свій Wi-Fi", CY + 50, F_BODY, C_DIM);
+    textC("торкнись, щоб вийти", CY + 120, F_SMALL, RGB565(85, 85, 85));
   }
   void onUp(int x, int y, int dx, int dy, float vx, float vy, bool tap) {
     if (tap) navPop();
     else trySwipeBack(dx, dy);
   }
 };
+
+void drawUpdate() {
+  textC("Оновлення", CY - 50, F_TITLE, C_TEXT);
+  textC(updVer.c_str(), CY - 22, F_SMALL, C_DIM);
+  arcAA(CX, CY, 204, 6, 0, 360, C_FAINT, 32);
+  if (updPct > 0) arcAA(CX, CY, 204, 6, 0, updPct * 3.6f, C_ACCENT, 32);
+  char b[12];
+  snprintf(b, sizeof(b), "%d%%", updPct);
+  textC(b, CY + 36, F_NUM2, C_ACCENT);
+  textC(updState == 1 ? "качаю на карту" : updState == 2 ? "записую" : "готово, перезапуск", CY + 74, F_SMALL, C_DIM);
+}
+
+void openByKey(const String &k) {
+  wakeScreen();
+  if (k == "home" || k == "face") { navHome(); return; }
+  if (k == "apps" || k == "hub") { doNav(NAV_HOME, nullptr, TR_NONE); doNav(NAV_PUSH, scrApps, TR_SLIDE_L); return; }
+  if (k == "quick") { doNav(NAV_HOME, nullptr, TR_NONE); doNav(NAV_PUSH, scrQuick, TR_SLIDE_D); return; }
+  for (int i = 0; i < NAPPS; i++)
+    if (k == APPS[i].key) {
+      if (top() == appScr[i]) return;
+      navPush(appScr[i], TR_ZOOM_IN);
+    }
+}
+
+// keep the UI upright however the puck is turned (tracked from the accelerometer)
+void orientTick(uint32_t now) {
+  static uint32_t last = 0;
+  static float drawnAng = 0;
+  static bool turning = false;
+  if (!screenOn || now - last < 40) return;
+  last = now;
+  bool lock = top()->lockOrient() || !cfg.autorot || !imuOk;
+  float target;
+  if (lock) {
+    target = 0;
+  } else {
+    float ax, ay;
+    if (!imuAccel(ax, ay)) return;
+    float gx = ax * uRx + ay * uRy, gy = ax * uDx + ay * uDy;
+    if (hypotf(gx, gy) < 0.35f) return;  // lying flat: keep the last angle
+    target = atan2f(-gx, gy);
+  }
+  float d = target - dispAng;
+  while (d > PI) d -= 2 * PI;
+  while (d < -PI) d += 2 * PI;
+  if (lock) {
+    dispAng = target;
+  } else {
+    if (!turning && fabsf(d) > 0.06f) turning = true;  // ~3.5 deg dead band against jitter
+    if (turning) {
+      dispAng += d * 0.35f;
+      if (fabsf(d) < 0.01f) turning = false;
+    }
+  }
+  float a = dispAng;
+  while (a > PI) a -= 2 * PI;
+  while (a < -PI) a += 2 * PI;
+  dispAng = a;
+  float moved = fabsf(a - drawnAng);
+  if (moved > PI) moved = 2 * PI - moved;
+  if (moved > 0.012f) {
+    drawnAng = a;
+    if (!top()->direct()) invalAll();
+  }
+}
 
 // ======================================================================
 // Auto-update from GitHub Releases, staged on microSD
@@ -3026,18 +2646,6 @@ bool versionNewer(const String &a, const String &b) {
     ib = eb < 0 ? b.length() : eb + 1;
   }
   return false;
-}
-
-void updProgress(uint32_t done, uint32_t total, const char *what) {
-  static int last = -1;
-  int pct = total ? (int)(100.0 * done / total) : 0;
-  if (pct == last) return;
-  last = pct;
-  gfx->fillRect(CX - 150, CY + 50, 300, 70, 0);
-  rrectAA(CX, CY + 66, 150, 7, 7, C_FAINT, 32);
-  if (pct > 0) rrectAA(CX - 150 + pct * 1.5f, CY + 66, pct * 1.5f, 7, 7, C_ACCENT, 32);
-  textC(what, CY + 104, F_SMALL, C_DIM);
-  present();
 }
 
 bool checkAndUpdate(bool force) {
@@ -3063,12 +2671,12 @@ bool checkAndUpdate(bool force) {
   if (!force && !versionNewer(ver, FW_VERSION)) { updMsg = "актуальна (" + ver + ")"; return false; }
   if (!force && ver == badVersion()) { updMsg = ver + " не запустилась, чекаю нову"; return false; }
 
-  bool wasOff = !screenOn;
-  if (wasOff) { setCpuFrequencyMhz(240); panelPower(true); setBright(cfg.bright); }
-  showScreen("Оновлення", "версія " + ver, C_ACCENT);
-  if (!http.begin(tls, base + "esp_hub.ino.bin")) { updMsg = "помилка адреси"; dirty = true; return false; }
+  updVer = "версія " + ver;
+  updPct = 0;
+  updState = 1;
+  if (!http.begin(tls, base + "esp_hub.ino.bin")) { updMsg = "помилка адреси"; updState = 0; return false; }
   code = http.GET();
-  if (code != 200) { updMsg = "bin: HTTP " + String(code); http.end(); dirty = true; return false; }
+  if (code != 200) { updMsg = "bin: HTTP " + String(code); http.end(); updState = 0; return false; }
   int len = http.getSize();
   WiFiClient *st = http.getStreamPtr();
   bool ok = false;
@@ -3086,7 +2694,7 @@ bool checkAndUpdate(bool force) {
             f.write(buf, n);
             got += n;
             lastData = millis();
-            updProgress(got, len > 0 ? len : 1, "качаю на карту");
+            updPct = len > 0 ? (int)(100.0 * got / len) : 0;
           }
         } else if (!http.connected()) {
           break;
@@ -3102,7 +2710,8 @@ bool checkAndUpdate(bool force) {
         File r = SD_MMC.open("/fw/new.bin");
         if (r && Update.begin(r.size())) {
           if (md5.length() == 32) Update.setMD5(md5.c_str());
-          updProgress(0, 1, "записую з карти");
+          updPct = 0;
+          updState = 2;
           size_t w = Update.writeStream(r);
           ok = (w == r.size()) && Update.end(true);
           if (!ok) updMsg = String("перевірка не пройшла: ") + Update.errorString();
@@ -3118,7 +2727,7 @@ bool checkAndUpdate(bool force) {
   } else {
     if (Update.begin(len > 0 ? len : UPDATE_SIZE_UNKNOWN)) {
       if (md5.length() == 32) Update.setMD5(md5.c_str());
-      updProgress(0, 1, "записую");
+      updState = 2;
       size_t w = Update.writeStream(*st);
       ok = (len < 0 || w == (size_t)len) && Update.end(true);
       if (!ok) updMsg = String("помилка: ") + Update.errorString();
@@ -3128,12 +2737,12 @@ bool checkAndUpdate(bool force) {
     http.end();
   }
   if (ok) {
-    showScreen("Готово", "версія " + ver + ", перезапуск...", C_GOOD);
-    delay(1000);
+    updPct = 100;
+    updState = 3;
+    delay(1500);
     ESP.restart();
   }
-  if (wasOff) { screenOn = true; sleepScreen(); }
-  dirty = true;
+  updState = 0;
   return false;
 }
 
@@ -3142,7 +2751,6 @@ bool rollbackFirmware() {
   if (!other) return false;
   return esp_ota_set_boot_partition(other) == ESP_OK;
 }
-
 // ======================================================================
 // Web page: live screen with touch, settings, updates
 // ======================================================================
@@ -3190,7 +2798,6 @@ bool sdMount(bool formatIfNeeded) {
 }
 
 String statusJson() {
-  pmuRead();
   JsonDocument d;
   d["online"] = true;
   d["id"] = devId;
@@ -3202,7 +2809,7 @@ String statusJson() {
   d["flush_ms"] = flushUs / 1000.0;
   d["draw_ms"] = drawUs / 1000.0;
   d["spi"] = prefs.getUChar("spi", 40);
-  d["drv"] = ownDrv ? "own" : "lib";
+  d["worst_ms"] = worstShown / 1000.0;
   d["angle"] = dispAng * RAD_TO_DEG;
   d["bright"] = cfg.bright;
   d["rssi"] = WiFi.RSSI();
@@ -3259,9 +2866,10 @@ void sendFrame(bool bmp) {
     web.send(200, "application/octet-stream", "");
   }
   bool ball = (top() == appScr[1] && drawnX >= 0);
+  const uint16_t *src = top()->direct() ? fb : front;
   for (int y0 = 0; y0 < H; y0 += 8) {
     int nr = Px::imin(8, H - y0);
-    memcpy(rows, &shown[y0 * W], nr * W * 2);
+    memcpy(rows, &src[y0 * W], nr * W * 2);
     if (ball) {
       uint16_t *r16 = (uint16_t *)rows;
       for (int sy = 0; sy < BALL_D; sy++) {
@@ -3283,17 +2891,6 @@ bool passOk() {
   web.send(403, "text/plain", "Невірний пароль");
   return false;
 }
-void openByKey(const String &k) {
-  wakeScreen();
-  if (k == "home" || k == "face") { navHome(); return; }
-  if (k == "hub") { navHome(); navPush(scrHub, TR_NONE, CX, CY); return; }
-  if (k == "quick") { navHome(); navPush(scrQuick, TR_NONE, CX, CY); return; }
-  for (int i = 0; i < NAPPS; i++)
-    if (k == APPS[i].key) {
-      if (top() == appScr[i]) return;
-      navPush(appScr[i], TR_ZOOM_IN, CX, CY);
-    }
-}
 
 void webSetup() {
   web.on("/", []() { web.send_P(200, "text/html", INDEX_HTML); });
@@ -3308,79 +2905,31 @@ void webSetup() {
     web.send(200, "text/plain", "ok");
   });
   web.on("/btn", []() {
-    if (web.arg("b") == "pwr") onPwr();
-    else onBack();
+    postCmd(web.arg("b") == "pwr" ? CMD_PWR : CMD_BACK, "");
     web.send(200, "text/plain", "ok");
   });
-  web.on("/bench", []() {
-    wakeScreen();
-    waitFlush();
-    JsonDocument d;
-    uint32_t t = micros();
-    memcpy(snap, wall, NPIX * 2);
-    d["memcpy"] = (micros() - t) / 1000.0;
-    t = micros();
-    for (int k = 0; k < 8; k++) blitIcon(k, 60 + k * 45, CY);
-    d["icons8"] = (micros() - t) / 1000.0;
-    t = micros();
-    drawIcon(0, CX, CY, 44);
-    d["bigicon"] = (micros() - t) / 1000.0;
-    t = micros();
-    glass(CX, CY, 116, 116, 116, 0, 0);
-    d["glass116"] = (micros() - t) / 1000.0;
-    t = micros();
-    ringAA(CX, CY, 221, 2, 0xFFFF, 5);
-    d["ring"] = (micros() - t) / 1000.0;
-    t = micros();
-    fillCircleAA(CX, CY, 58, 0xFFFF, 5);
-    d["circle58"] = (micros() - t) / 1000.0;
-    t = micros();
-    textC("Налаштування", CY, F_BODY, C_TEXT);
-    d["text"] = (micros() - t) / 1000.0;
-    t = micros();
-    textC("12:34", CY, F_TIME, C_TEXT);
-    d["bigtext"] = (micros() - t) / 1000.0;
-    t = micros();
-    for (int i = 0; i < NPIX; i++) fb[i] = Px::mix(snap[i], fb[i], 16);
-    d["fade"] = (micros() - t) / 1000.0;
-    bool keep = flushBE;
-    flushBE = false;
-    t = micros();
-    present();
-    d["flush"] = (micros() - t) / 1000.0;
-    flushBE = true;
-    t = micros();
-    present();
-    d["flush_be"] = (micros() - t) / 1000.0;
-    flushBE = keep;
-    t = micros();
-    restoreAnnulus(wall, 128, 228);
-    d["annulus"] = (micros() - t) / 1000.0;
-    dirty = true;
-    String out;
-    serializeJson(d, out);
-    web.send(200, "application/json", out);
-  });
-  web.on("/wake", []() { wakeScreen(); web.send(200, "text/plain", "ok"); });
-  web.on("/app", []() { openByKey(web.arg("name")); web.send(200, "text/plain", "ok"); });
-  web.on("/text", []() {
-    addMessage(web.arg("t"), web.hasArg("from") ? web.arg("from") : String("веб"));
-    web.send(200, "text/plain", "ok");
-  });
+  web.on("/wake", []() { postCmd(CMD_WAKE, ""); web.send(200, "text/plain", "ok"); });
+  web.on("/app", []() { postCmd(CMD_APP, web.arg("name")); web.send(200, "text/plain", "ok"); });
+  web.on("/text", []() { postCmd(CMD_TEXT, web.arg("t")); web.send(200, "text/plain", "ok"); });
   web.on("/bright", []() {
     cfg.bright = Px::imin(255, Px::imax(10, web.arg("v").toInt()));
     saveCfg();
-    wakeScreen();
+    postCmd(CMD_WAKE, "");
     web.send(200, "text/plain", "ok");
   });
   web.on("/settime", []() {
     long t = web.arg("t").toInt();
-    if (t > 1700000000) setClock((time_t)t);
+    if (t > 1700000000) {
+      struct timeval tv = {(time_t)t, 0};
+      settimeofday(&tv, nullptr);
+      rtcWrite((time_t)t);
+      postCmd(CMD_REFRESH, "");
+    }
     web.send(200, "text/plain", t > 1700000000 ? "OK" : "bad time");
   });
   web.on("/cfg", []() {
     if (web.hasArg("face")) cfg.face = web.arg("face").toInt() % 2;
-    if (web.hasArg("wall")) { cfg.wallId = web.arg("wall").toInt() % 4; makeWallpaper(cfg.wallId); }
+    if (web.hasArg("accent")) cfg.accent = web.arg("accent").toInt() % NACC;
     if (web.hasArg("timeout")) cfg.timeout = Px::imax(5, web.arg("timeout").toInt());
     if (web.hasArg("aod")) cfg.aod = web.arg("aod").toInt();
     if (web.hasArg("anim")) cfg.anim = web.arg("anim").toInt();
@@ -3388,12 +2937,10 @@ void webSetup() {
     if (web.hasArg("tswap")) cfg.tswap = web.arg("tswap").toInt();
     if (web.hasArg("tfx")) cfg.tfx = web.arg("tfx").toInt();
     if (web.hasArg("tfy")) cfg.tfy = web.arg("tfy").toInt();
-    if (web.hasArg("autorot")) { cfg.autorot = web.arg("autorot").toInt(); if (!cfg.autorot) dispAng = 0; }
-    if (web.hasArg("drv")) prefs.putUChar("drv", web.arg("drv").toInt() ? 1 : 0);
-    if (web.hasArg("be")) { flushBE = web.arg("be").toInt(); prefs.putBool("flushbe", flushBE); }
+    if (web.hasArg("autorot")) cfg.autorot = web.arg("autorot").toInt();
     if (web.hasArg("spi")) prefs.putUChar("spi", Px::imin(80, Px::imax(20, web.arg("spi").toInt())));
     saveCfg();
-    dirty = true;
+    postCmd(CMD_REFRESH, "");
     web.send(200, "text/plain", "ok");
   });
   web.on("/checkupdate", []() {
@@ -3425,29 +2972,35 @@ void webSetup() {
   });
   web.on("/sdformat", []() {
     if (!passOk()) return;
-    showScreen("microSD", "форматую карту...", C_WARN);
     sdOk = sdMount(true);
-    dirty = true;
     web.send(200, "text/plain", sdOk ? "OK: карта відформатована і змонтована" : "Не вдалося: " + sdCardInfo());
   });
   web.on("/update", HTTP_POST,
     []() {
       bool ok = webOtaOk && !Update.hasError();
       web.send(200, "text/plain", ok ? "OK, перезапуск..." : (webOtaOk ? "Помилка оновлення" : "Невірний пароль"));
-      if (ok) { delay(500); ESP.restart(); }
-      dirty = true;
+      if (ok) {
+        updState = 3;
+        delay(800);
+        ESP.restart();
+      }
+      updState = 0;
     },
     []() {
       HTTPUpload &up = web.upload();
       if (up.status == UPLOAD_FILE_START) {
         webOtaOk = (web.arg("p") == OTA_PASS);
         if (!webOtaOk) return;
-        showScreen("Оновлення", "по Wi-Fi, не вимикай", C_ACCENT);
+        updVer = "з веб-сторінки";
+        updPct = 0;
+        updState = 2;
         if (!Update.begin(UPDATE_SIZE_UNKNOWN)) webOtaOk = false;
       } else if (up.status == UPLOAD_FILE_WRITE && webOtaOk) {
         if (Update.write(up.buf, up.currentSize) != up.currentSize) webOtaOk = false;
+        updPct = Px::imin(99, (int)(up.totalSize / 20000));
       } else if (up.status == UPLOAD_FILE_END && webOtaOk) {
         if (!Update.end(true)) webOtaOk = false;
+        updPct = 100;
       }
     });
 }
@@ -3455,117 +3008,81 @@ void webSetup() {
 void otaSetup() {
   ArduinoOTA.setHostname(devId.c_str());
   ArduinoOTA.setPassword(OTA_PASS);
-  ArduinoOTA.onStart([]() { showScreen("Оновлення", "по Wi-Fi, не вимикай", C_ACCENT); });
-  ArduinoOTA.onProgress([](unsigned int done, unsigned int total) { updProgress(done, total, "записую"); });
-  ArduinoOTA.onEnd([]() { showScreen("Готово", "перезапуск...", C_GOOD); });
-  ArduinoOTA.onError([](ota_error_t e) { showScreen("Помилка", "оновлення не вдалося", C_WARN); dirty = true; });
+  ArduinoOTA.onStart([]() { updVer = "з Arduino IDE"; updPct = 0; updState = 2; });
+  ArduinoOTA.onProgress([](unsigned int done, unsigned int total) { updPct = total ? (int)(100.0 * done / total) : 0; });
+  ArduinoOTA.onEnd([]() { updState = 3; });
+  ArduinoOTA.onError([](ota_error_t e) { updState = 0; });
   ArduinoOTA.begin();
   otaStarted = true;
 }
 
-// keep the UI upright however the puck is turned (tracked from the accelerometer)
-void orientTick(uint32_t now) {
-  static uint32_t last = 0;
-  static float drawnAng = 0;
-  static bool turning = false;
-  if (!screenOn || now - last < 40) return;
-  last = now;
-  bool lock = top()->lockOrient() || !cfg.autorot || (!ownDrv && !rotBuf) || !imuOk;
-  float target;
-  if (lock) {
-    target = 0;
-  } else {
-    float ax, ay;
-    if (!imuAccel(ax, ay)) return;
-    float gx = ax * uRx + ay * uRy, gy = ax * uDx + ay * uDy;
-    if (hypotf(gx, gy) < 0.35f) return;  // lying flat: keep the last angle
-    target = atan2f(-gx, gy);
-  }
-  float d = target - dispAng;
-  while (d > PI) d -= 2 * PI;
-  while (d < -PI) d += 2 * PI;
-  if (lock) {
-    dispAng = target;
-  } else {
-    if (!turning && fabsf(d) > 0.06f) turning = true;  // ~3.5 deg dead band against jitter
-    if (turning) {
-      dispAng += d * 0.35f;
-      if (fabsf(d) < 0.01f) turning = false;
+// ======================================================================
+// Network task (core 0): Wi-Fi, web page, OTA, updates, battery. Never blocks the UI.
+// ======================================================================
+void netTask(void *arg) {
+  uint32_t lastBat = 0, nextUpd = 60000;
+  for (;;) {
+    uint32_t now = millis();
+    if (wifiApplyReq) {
+      wifiApplyReq = false;
+      applyWifi();
+      if (WiFi.getMode() != WIFI_OFF) esp_wifi_set_ps(screenOn ? WIFI_PS_MIN_MODEM : WIFI_PS_MAX_MODEM);
     }
-  }
-  float a = dispAng;
-  while (a > PI) a -= 2 * PI;
-  while (a < -PI) a += 2 * PI;
-  dispAng = a;
-  float moved = fabsf(a - drawnAng);
-  if (moved > PI) moved = 2 * PI - moved;
-  if (moved > 0.008f) {
-    drawnAng = a;
-    dirty = true;
-  }
-}
-
-// ======================================================================
-// Background services
-// ======================================================================
-void services(uint32_t now) {
-  web.handleClient();
-  if (otaStarted) ArduinoOTA.handle();
-  if (portalActive) {
-    if (wm.process() || now - portalStart > 610000) {
+    if (portalReq) { portalReq = false; startPortal(); }
+    if (portalStopReq) { portalStopReq = false; stopPortal(); }
+    web.handleClient();
+    if (otaStarted) ArduinoOTA.handle();
+    if (portalActive && (wm.process() || now - portalStart > 610000)) {
       portalActive = false;
       web.begin();
-      dirty = true;
     }
-  }
-  if (!otaStarted && WiFi.status() == WL_CONNECTED) otaSetup();
-  if (rtcSyncPending) {
-    rtcSyncPending = false;
-    rtcWrite(time(nullptr));
-  }
-  if (tmr.running && (int32_t)(now - tmr.endAt) >= 0) {
-    tmr.running = false;
-    tmr.remain = 0;
-    tmr.done = true;
-    wakeScreen();
-    if (top() != appScr[4]) navPush(appScr[4], TR_ZOOM_IN, CX, CY);
-    dirty = true;
-  }
-  static uint32_t nextUpd = 60000;
-  if (updNow || now > nextUpd) {
-    bool idle = !screenOn || depth == 1 || top() == scrHub || updNow;
-    if (WiFi.status() != WL_CONNECTED) {
-      if (updNow) updMsg = "немає Wi-Fi";
-      updNow = false;
-      nextUpd = now + 60000;
-    } else if (!idle || tr.active) {
-      nextUpd = now + 60000;
-    } else {
-      nextUpd = now + 600000;
-      bool f = updForce;
-      updNow = updForce = false;
-      checkAndUpdate(f);
+    if (!otaStarted && WiFi.status() == WL_CONNECTED) otaSetup();
+    if (rtcSyncPending) {
+      rtcSyncPending = false;
+      rtcWrite(time(nullptr));
     }
-  }
-  static uint32_t lastSec = 0;
-  if (now - lastSec >= 1000) {
-    lastSec = now;
-    fps = frames;
-    frames = 0;
+    if (batReq || now - lastBat > 5000) {
+      batReq = false;
+      lastBat = now;
+      pmuRead();
+    }
+    if (updNow || (int32_t)(now - nextUpd) > 0) {
+      if (WiFi.status() != WL_CONNECTED) {
+        if (updNow) updMsg = "немає Wi-Fi";
+        updNow = false;
+        nextUpd = now + 60000;
+      } else {
+        nextUpd = now + 600000;
+        bool f = updForce;
+        updNow = updForce = false;
+        checkAndUpdate(f);
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(3));
   }
 }
 
 // ======================================================================
-// Setup / loop
+// Setup / loop (core 1: input, animation, drawing only)
 // ======================================================================
+void render() {
+  Rect r = dirtyR;
+  dirtyAny = false;
+  uint32_t t0 = micros();
+  clearFb();
+  if (updState) drawUpdate();
+  else top()->draw();
+  drawUs = micros() - t0;
+  presentRect(r);
+}
+
 void setup() {
   Serial.begin(115200);
-  delay(400);
+  delay(300);
   Serial.printf("\n[boot] EspHub %s, reset reason %d\n", FW_VERSION, (int)esp_reset_reason());
   bootGuardBegin();
-  DBG("guard ok");
   i2cMux = xSemaphoreCreateMutex();
-  Network.begin();  // TCP/IP stack up even if Wi-Fi later fails
+  Network.begin();
   Wire.begin(I2C_SDA, I2C_SCL, 400000);
   Wire.setTimeOut(50);
   pinMode(BOOT_BTN, INPUT_PULLUP);
@@ -3574,67 +3091,47 @@ void setup() {
   sp.begin("esphub", true);
   uint32_t spiHz = (uint32_t)sp.getUChar("spi", 40) * 1000000UL;
   sp.end();
-  DBG("gfx begin");
   if (!gfx->begin(spiHz)) {
     Serial.println("Display init failed");
     while (true) delay(1000);
   }
-  Preferences dp;
-  dp.begin("esphub", true);
-  bool wantOwn = dp.getUChar("drv", 0) == 1;
-  dp.end();
-  if (wantOwn) ownDrv = lcdInitOwn(spiHz);
   gfx->setUTF8Print(true);
-  fb = bg = shown = bufA = gfx->getFramebuffer();
-  bufB = (uint16_t *)ps_malloc(NPIX * 2);
-  rotBuf = (uint16_t *)ps_malloc(NPIX * 2);
-  panelMux = xSemaphoreCreateMutex();
-  beBuf = (uint16_t *)heap_caps_malloc(W * 16 * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-  xTaskCreatePinnedToCore(flushTask, "flush", 4096, nullptr, 2, &flushTaskH, 0);
-  setBright(0);
-
-  wall = (uint16_t *)ps_malloc(NPIX * 2);
-  wallBlur = (uint16_t *)ps_malloc(NPIX * 2);
-  dimBg = (uint16_t *)ps_malloc(NPIX * 2);
-  snap = (uint16_t *)ps_malloc(NPIX * 2);
-  nbuf = (uint16_t *)ps_malloc(NPIX * 2);
-  iconSpr = (uint16_t *)ps_malloc(NAPPS * ICON_D * ICON_D * 2);
-  iconA = (uint8_t *)ps_malloc(ICON_D * ICON_D);
+  fb = bg = gfx->getFramebuffer();
+  front = (uint16_t *)ps_malloc(NPIX * 2);
   wallMask = (uint8_t *)ps_malloc(NPIX);
-  if (!bufB || !wall || !wallBlur || !dimBg || !snap || !nbuf || !iconSpr || !iconA || !wallMask) {
-    setBright(150);
-    showScreen("Помилка", "немає PSRAM: перевір PSRAM OPI", C_WARN);
+  stage = (uint16_t *)heap_caps_malloc(STAGE_PX * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+  if (!stage) stage = (uint16_t *)malloc(STAGE_PX * 2);
+  panelMux = xSemaphoreCreateMutex();
+  uiQ = xQueueCreate(8, sizeof(UiCmd));
+  panel->setBrightness(0);
+  hwBright = 0;
+  if (!front || !wallMask || !stage) {
+    panel->setBrightness(150);
+    Serial.println("PSRAM missing");
     while (true) delay(1000);
   }
+  xTaskCreatePinnedToCore(flushTask, "flush", 4096, nullptr, 3, &flushTaskH, 0);
+  DBG("display ok");
 
-  DBG("psram ok");
   prefs.begin("esphub", false);
   loadCfg();
-  flushBE = prefs.getBool("flushbe", false);
   setenv("TZ", TZ_STR, 1);
   tzset();
 
-  gfx->fillScreen(0);
+  clearFb();
   textC("EspHub", CY + 10, F_TITLE, C_TEXT);
+  fillCircleAA(CX, CY + 40, 4, C_ACCENT, 32);
   present();
-  for (int b = 0; b <= cfg.bright; b += 8) { setBright(b); delay(4); }
-  curBright = cfg.bright;
+  for (int b = 0; b <= cfg.bright; b += 10) { wantBright = b; delay(8); }
+  curBrightF = cfg.bright;
 
-  DBG("splash shown");
   pmuInit();
   pmuRead();
-  DBG("pmu ok");
   imuInit();
   touchInit();
-  {
-    String sc = "i2c:";
-    for (uint8_t a = 1; a < 127; a++)
-      if (i2cProbe(a)) sc += " " + String(a, HEX);
-    DBG(sc.c_str());
-  }
   loadTilt();
-  DBG("touch ok");
   rtcBoot();
+  DBG("sensors ok");
 
   uint64_t chip = ESP.getEfuseMac();
   char idbuf[16];
@@ -3643,21 +3140,14 @@ void setup() {
   devName = prefs.getString("name", devId);
   apName = "EspHub-" + devId.substring(4);
 
-  DBG("rtc ok");
   sdOk = sdMount(false);
-
-  DBG("sd done");
-  makeWallpaper(cfg.wallId == 3 ? 3 : cfg.wallId);
-  DBG("wallpaper ok");
-  buildIcons();
   ringR[0] = 0;
   ringR[1] = 36;
   for (int r = 2; r <= RINGS; r++) ringR[r] = ringR[1] + (r - 1) * (218 - ringR[1]) / (RINGS - 1);
   makeBallSprite();
 
-  DBG("icons ok");
   scrFace = new FaceScreen();
-  scrHub = new HubScreen();
+  scrApps = new AppsScreen();
   scrQuick = new QuickScreen();
   scrMsgView = new MsgViewScreen();
   scrPicker = new PickerScreen();
@@ -3671,46 +3161,57 @@ void setup() {
   appScr[5] = new LightScreen();
   appScr[6] = new MsgsScreen();
   appScr[7] = scrAbout;
-
   DBG("screens ok");
+
   webSetup();
   bool resetWifi = digitalRead(BOOT_BTN) == LOW;
   if (cfg.wifi || resetWifi) {
     wifiOn();
-    if (resetWifi) {
+    if (resetWifi && !wifiBroken) {
       wm.resetSettings();
       while (digitalRead(BOOT_BTN) == LOW) delay(10);
     }
   }
   if (!wifiBroken && ((cfg.wifi && !wifiSaved()) || resetWifi)) startPortal();
   else if (!wifiBroken) web.begin();
-
   DBG("wifi started");
+
   stackS[0] = scrFace;
   stackT[0] = TR_NONE;
   depth = 1;
   scrFace->enter();
-  if (portalActive) navPush(scrWifi, TR_NONE, CX, CY);
+  if (portalActive) doNav(NAV_PUSH, scrWifi, TR_SLIDE_L);
   lastInput = millis();
-  dirty = true;
-  xTaskCreatePinnedToCore(touchTask, "touch", 3072, nullptr, 3, nullptr, 0);
+  invalAll();
+  xTaskCreatePinnedToCore(touchTask, "touch", 3072, nullptr, 4, nullptr, 0);
+  xTaskCreatePinnedToCore(netTask, "net", 16384, nullptr, 1, nullptr, 0);
   DBG("setup done");
 }
 
 void loop() {
   uint32_t now = millis();
-  static uint32_t lastAlive = 0;
-  if (now - lastAlive > 5000) {
-    lastAlive = now;
-    Serial.printf("[alive] up %lus heap %u psram %u screen %d wifi %d ip %s bat %d%% %dmV\n", (unsigned long)(now / 1000),
-                  (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram(), (int)screenOn, (int)WiFi.status(),
-                  WiFi.localIP().toString().c_str(), bat.pct, bat.mv);
-  }
   bootGuardTick();
-  services(now);
+  uiCmds();
   inputTick(now);
   orientTick(now);
+  fadeTick(now);
   powerTick(now);
+  if (tmr.running && (int32_t)(now - tmr.endAt) >= 0) {
+    tmr.running = false;
+    tmr.remain = 0;
+    tmr.done = true;
+    wakeScreen();
+    if (top() != appScr[4]) navPush(appScr[4], TR_ZOOM_IN);
+    invalAll();
+  }
+  static uint32_t lastSec = 0, lastFrame = 0;
+  if (now - lastSec >= 1000) {
+    lastSec = now;
+    fps = frames;
+    frames = 0;
+    static uint8_t win = 0;
+    if (++win >= 5) { win = 0; worstShown = worstUs; worstUs = 0; }
+  }
   if (!screenOn) {
     static int lastMin = -1;
     if (cfg.aod) {
@@ -3721,23 +3222,22 @@ void loop() {
     delay(20);
     return;
   }
-  if (tr.active) {
-    transStep(now);
+  static int lastUpd = 0, lastPct = -1;
+  if (updState != lastUpd) { lastUpd = updState; invalAll(); }
+  if (updState && updPct != lastPct) { lastPct = updPct; invalAll(); }
+  Screen *s = top();
+  if (s->direct() && !updState) {
+    s->tick(now);
     return;
   }
-  Screen *s = top();
-  if (s->tick(now)) dirty = true;
-  if (dirty) {
-    dirty = false;
-    uint32_t t0 = micros();
-    s->draw();
-    drawUs = micros() - t0;
-    if (s->animated()) presentAsync();
-    else {
-      waitFlush();
-      present();
-    }
+  if (!updState && s->tick(now)) invalAll();
+  if (dirtyAny && fadePhase != 1) {
+    uint32_t t = micros();
+    if (lastFrame && t - lastFrame < 200000) worstUs = max(worstUs, t - lastFrame);
+    lastFrame = t;
+    render();
   } else {
-    delay(3);
+    lastFrame = 0;
+    delay(2);
   }
 }
