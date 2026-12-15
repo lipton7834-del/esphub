@@ -38,7 +38,7 @@
 #ifndef UPDATE_BASE
 #define UPDATE_BASE ""
 #endif
-#define FW_VERSION "3.0.0"
+#define FW_VERSION "3.0.1"
 #define DBG(m) do { Serial.printf("[boot %lu] %s\n", (unsigned long)millis(), m); Serial.flush(); } while (0)
 #define TZ_STR "EET-2EEST,M3.5.0/3,M10.5.0/4"
 
@@ -705,7 +705,7 @@ void sendRect(Rect r, float a) {
     int x0 = r.x0 & ~1, x1 = Px::imin(W, (r.x1 + 1) & ~1), y0 = r.y0 & ~1, y1 = Px::imin(H, (r.y1 + 1) & ~1);
     int w = x1 - x0;
     if (w <= 0 || y1 <= y0) return;
-    int rows = Px::imax(1, STAGE_PX / w);
+    int rows = Px::imax(2, (STAGE_PX / w) & ~1);  // the controller needs even row starts and heights
     for (int y = y0; y < y1; y += rows) {
       int n = Px::imin(rows, y1 - y);
       for (int i = 0; i < n; i++) memcpy(stage + i * w, front + (y + i) * W + x0, w * 2);
@@ -726,7 +726,7 @@ void sendRect(Rect r, float a) {
   int y0 = Px::imax(0, (int)floorf(mny) - 2) & ~1, y1 = Px::imin(H, ((int)ceilf(mxy) + 3) & ~1);
   int w = x1 - x0;
   if (w <= 0 || y1 <= y0) return;
-  int rows = Px::imax(1, STAGE_PX / w);
+  int rows = Px::imax(2, (STAGE_PX / w) & ~1);  // the controller needs even row starts and heights
   int32_t stx = (int32_t)(c * 65536.0f), sty = (int32_t)(-s * 65536.0f);
   for (int y = y0; y < y1; y += rows) {
     int n = Px::imin(rows, y1 - y);
